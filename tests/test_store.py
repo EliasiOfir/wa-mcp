@@ -148,10 +148,11 @@ def test_private_id_gets_its_phone_from_a_local_number(root):
     assert (chat.phone, chat.lid) == ("+972505555555", "99887766@lid")
 
 
-def test_private_id_gets_its_phone_from_the_lid_database(root):
+@pytest.mark.parametrize("identifier,number", [("99887766@lid", "972505555555"), ("99887766", "+972505555555"), ("99887766:0@lid", "972505555555@s.whatsapp.net")])
+def test_private_id_gets_its_phone_from_the_lid_database(root, identifier, number):
     con = sqlite3.connect(root / "LID.sqlite")
     con.execute("CREATE TABLE ZWAZACCOUNT (Z_PK INTEGER PRIMARY KEY, ZIDENTIFIER, ZPHONENUMBER)")
-    con.execute("INSERT INTO ZWAZACCOUNT VALUES (1, '99887766@lid', '972505555555')")
+    con.execute("INSERT INTO ZWAZACCOUNT VALUES (1, ?, ?)", (identifier, number))
     con.commit()
     con.close()
     assert next(c for c in Store(root).chats() if c.pk == LID).phone == "+972505555555"
@@ -190,6 +191,14 @@ def test_unsaved_people_are_marked(root):
     assert "Dana Cohen" in [c.title for c in s.chats()]
     (root / "ContactsV2.sqlite").unlink()
     assert not any(c.title.startswith("~") for c in s.chats())  # without contacts there is nothing to compare with
+
+
+def test_saved_name_wins_everywhere(root):
+    add_contact_row(root, "Noa Bar", "050-666-6666", lid="555@lid")  # Noa in the group
+    add_contact_row(root, "Dana C.", None, lid="99887766")
+    s = Store(root)
+    assert [m["name"] for m in s.members(TEAM)] == ["Yossi", "Noa Bar"]
+    assert next(c for c in s.chats() if c.pk == LID).title == "Dana C."
 
 
 def test_quoted_stanza_rejects_junk():

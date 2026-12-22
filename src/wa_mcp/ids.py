@@ -30,6 +30,13 @@ def phone_from_jid(value: str | None) -> str | None:
     return _valid(re.sub(r"\D", "", user.split(":")[0]))
 
 
+def lid_from(value) -> str | None:
+    """WhatsApp's private id for a person, with or without its '@lid' ending -> '998@lid'."""
+    user, _, server = str(value or "").partition("@")
+    user = user.split(":")[0]
+    return f"{user}@lid" if user.isdigit() and server in ("", "lid") else None
+
+
 def international(value: str | None, country_code: str) -> str | None:
     """A number as typed in an address book -> '+<country><number>', or None when the country is unclear."""
     value = (value or "").strip()

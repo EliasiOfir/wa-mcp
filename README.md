@@ -86,6 +86,7 @@ The tests use a made-up database with the same layout and never open WhatsApp. O
 
 - **WhatsApp's database layout is undocumented** and can change with any update. `wa_status` reports missing columns.
 - **Only messages synced to this Mac are visible.** Older ones may exist only on your phone, and new ones arrive only while the WhatsApp app runs.
+- **Many files are not on the Mac.** WhatsApp for Mac clears its media cache, so an older photo or voice note may have to be opened in WhatsApp once before Claude can view or transcribe it.
 - **Opening a draft opens the chat**, which marks it as read, may show blue ticks, and may replace text you had already typed there. Reading with the other tools does not.
 - **Chats locked in WhatsApp** are not treated specially. Hide them in the config.
 - **Phone rules need the number as WhatsApp stores it.** A few countries, such as Mexico and Brazil, have two forms of the same number. Run `wa-mcp doctor` after adding a rule to check that it matches a chat.

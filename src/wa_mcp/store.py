@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote
 
-from .ids import international, jid_kind, one_line, phone_from_jid
+from .ids import international, jid_kind, lid_from, one_line, phone_from_jid
 
 EPOCH = 978307200  # Core Data dates count from 2001-01-01 UTC
 CHATS_DB, CONTACTS_DB, LID_DB = "ChatStorage.sqlite", "ContactsV2.sqlite", "LID.sqlite"
@@ -25,7 +25,7 @@ CHATS_DB, CONTACTS_DB, LID_DB = "ChatStorage.sqlite", "ContactsV2.sqlite", "LID.
 GROUP_EVENT = 6  # joins, leaves and similar notices: noise for reading, so they are left out
 KINDS = {
     0: "text", 1: "photo", 2: "video", 3: "voice", 4: "contact", 5: "location",
-    7: "link", 8: "document", 10: "system", 11: "gif", 14: "deleted", 15: "sticker",
+    7: "link", 8: "document", 10: "system", 11: "gif", 14: "deleted", 15: "sticker", 46: "poll", 59: "call",
 }
 MEDIA_TYPES = {"photo": 1, "video": 2, "voice": 3, "document": 8, "gif": 11, "sticker": 15}
 
@@ -72,7 +72,10 @@ class People:
     problem: str | None = None  # why contacts are unavailable
     phone_by_lid: dict[str, str] = field(default_factory=dict)
     lid_by_phone: dict[str, str] = field(default_factory=dict)
-    saved_ids: set[str] = field(default_factory=set)  # every known id of every saved contact
+    name_by_id: dict[str, str] = field(default_factory=dict)  # saved name by jid, private id or phone
+
+    def saved_name(self, *ids: str | None) -> str | None:
+        return next((self.name_by_id[i] for i in ids if i in self.name_by_id), None)
 
 
 @dataclass(frozen=True)
@@ -231,7 +234,7 @@ class Store:
                     for r in con.execute(f"SELECT {pick} FROM ZWAADDRESSBOOKCONTACT"):
                         jid, raw = r["ZWHATSAPPID"], str(r["ZPHONENUMBER"] or "")
                         phone = phone_from_jid(jid) or international(raw, self.country_code)
-                        lid = r["ZLID"] or (jid if jid and jid.endswith("@lid") else None)
+                        lid = lid_from(r["ZLID"]) or (lid_from(jid) if jid and jid.endswith("@lid") else None)
                         if lid and phone:
                             out.phone_by_lid[lid] = phone
                         if r["ZFULLNAME"]:
@@ -240,24 +243,23 @@ class Store:
             out.problem = str(exc)
         try:
             with self._open(LID_DB) as con:
-                phone_cols = [c for c in self._cols(con, "ZWAZACCOUNT") if "PHONE" in c]
-                for r in con.execute("SELECT * FROM ZWAZACCOUNT") if phone_cols else ():
-                    lid = next((v for v in tuple(r) if isinstance(v, str) and v.endswith("@lid")), None)
-                    phone = next(filter(None, (phone_from_jid(str(r[c]).lstrip("+")) for c in phone_cols if r[c])), None)
+                known = {"ZIDENTIFIER", "ZPHONENUMBER"} <= self._cols(con, "ZWAZACCOUNT")
+                for r in con.execute("SELECT ZIDENTIFIER, ZPHONENUMBER FROM ZWAZACCOUNT") if known else ():
+                    lid, phone = lid_from(r["ZIDENTIFIER"]), phone_from_jid(str(r["ZPHONENUMBER"] or "").lstrip("+"))
                     if lid and phone:
                         out.phone_by_lid[lid] = phone
         except StoreError:
             pass  # optional: without it, some people have no known phone number
         out.lid_by_phone = {phone: lid for lid, phone in out.phone_by_lid.items()}
         for c in out.contacts:
-            out.saved_ids.update(filter(None, (c.jid, c.lid, c.phone, out.lid_by_phone.get(c.phone))))
+            for i in filter(None, (c.jid, c.lid, c.phone, out.lid_by_phone.get(c.phone))):
+                out.name_by_id.setdefault(i, c.name)
         return out
 
     # --- chats
 
     def chats(self) -> list[Chat]:
         people = self.people()
-        saved_ids = people.saved_ids
         with self._open(CHATS_DB) as con:
             cols = self._cols(con, "ZWACHATSESSION")
             where = " AND ".join(["ZCONTACTJID IS NOT NULL"] + [f"IFNULL({c},0)=0" for c in ("ZREMOVED", "ZHIDDEN") if c in cols])
@@ -274,8 +276,9 @@ class Store:
             phone = people.phone_by_lid.get(jid) if is_lid else phone_from_jid(jid)
             lid = jid if is_lid else people.lid_by_phone.get(phone)
             title = one_line(r["ZPARTNERNAME"]) or phone or jid
-            saved = people.problem or not saved_ids.isdisjoint((jid, phone, lid))
-            if jid_kind(jid) == "person" and not saved and re.search(r"[^\W\d_]", title) and title != jid:
+            if jid_kind(jid) == "person" and (name := people.saved_name(jid, phone, lid)):
+                title = name
+            elif jid_kind(jid) == "person" and not people.problem and re.search(r"[^\W\d_]", title) and title != jid:
                 title = f"~{title.lstrip('~ ')}"  # not a saved contact, so possibly a name they chose
             out.append(Chat(r["Z_PK"], jid, title, phone, lid,
                             r["ZUNREADCOUNT"] or 0, from_core(r["ZLASTMESSAGEDATE"]), bool(r["archived"])))
@@ -294,12 +297,13 @@ class Store:
         people = self.people()
         out, unnamed = {}, {}
         for r in rows:
-            keys = r.keys()
-            name = next((one_line(r[c]) for c in ("ZCONTACTNAME", "ZFIRSTNAME") if c in keys and r[c]), "")
+            keys, jid = r.keys(), r["ZMEMBERJID"] or ""
+            name = people.saved_name(jid, phone_from_jid(jid), people.phone_by_lid.get(jid)) or next(
+                (one_line(r[c]) for c in ("ZCONTACTNAME", "ZFIRSTNAME") if c in keys and r[c]), "")
             if name:
                 out[r["Z_PK"]] = name
             else:
-                unnamed[r["Z_PK"]] = r["ZMEMBERJID"] or ""
+                unnamed[r["Z_PK"]] = jid
         push = {}
         if unnamed and {"ZJID", "ZPUSHNAME"} <= self._cols(con, "ZWAPROFILEPUSHNAME"):
             jids = sorted(set(unnamed.values()))
