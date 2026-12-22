@@ -2,7 +2,7 @@
 
 The schema is WhatsApp's own Core Data store and is undocumented, so optional
 columns are looked up before use and `missing()` reports what changed.
-Databases are opened with mode=ro and query_only. Nothing here can write.
+Nothing here writes to WhatsApp's folder, not even SQLite's helper files.
 """
 
 from __future__ import annotations
@@ -13,14 +13,18 @@ import shutil
 import sqlite3
 import tempfile
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote
 
-EPOCH = 978307200  # Core Data dates count from 2001-01-01 UTC
+from .ids import international, jid_kind, one_line, phone_from_jid
 
+EPOCH = 978307200  # Core Data dates count from 2001-01-01 UTC
+CHATS_DB, CONTACTS_DB, LID_DB = "ChatStorage.sqlite", "ContactsV2.sqlite", "LID.sqlite"
+
+GROUP_EVENT = 6  # joins, leaves and similar notices: noise for reading, so they are left out
 KINDS = {
-    0: "text", 1: "photo", 2: "video", 3: "voice", 4: "contact", 5: "location", 6: "system",
+    0: "text", 1: "photo", 2: "video", 3: "voice", 4: "contact", 5: "location",
     7: "link", 8: "document", 10: "system", 11: "gif", 14: "deleted", 15: "sticker",
 }
 MEDIA_TYPES = {"photo": 1, "video": 2, "voice": 3, "document": 8, "gif": 11, "sticker": 15}
@@ -43,6 +47,7 @@ class Chat:
     jid: str
     title: str
     phone: str | None
+    lid: str | None
     unread: int  # -1: marked as unread by hand
     last: dt.datetime | None
     archived: bool
@@ -50,6 +55,23 @@ class Chat:
     @property
     def kind(self) -> str:
         return jid_kind(self.jid)
+
+
+@dataclass(frozen=True)
+class Contact:
+    name: str
+    phone: str | None  # international form, or None when unclear
+    raw_phone: str
+    jid: str | None
+    lid: str | None
+
+
+@dataclass
+class People:
+    contacts: list[Contact] = field(default_factory=list)
+    problem: str | None = None  # why contacts are unavailable
+    phone_by_lid: dict[str, str] = field(default_factory=dict)
+    lid_by_phone: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -63,19 +85,8 @@ class Message:
     sender: str  # "" for me and for one-to-one chats
     media_path: str | None = None
     media_title: str = ""
-    media_size: int = 0
     duration: int = 0
     reply_to: int | None = None
-
-
-def jid_kind(jid: str) -> str:
-    if jid.endswith("@g.us"):
-        return "group"
-    if jid.endswith("@newsletter"):
-        return "channel"
-    if jid.endswith(("@s.whatsapp.net", "@lid")):
-        return "person"
-    return "other"
 
 
 def from_core(value) -> dt.datetime | None:
@@ -86,26 +97,12 @@ def to_core(value: dt.datetime) -> float:
     return value.timestamp() - EPOCH
 
 
-def phone_from(value: str | None) -> str | None:
-    """'972501234567@s.whatsapp.net' or '+972 50-123-4567' -> '+972501234567'."""
-    if not value or value.endswith(("@lid", "@g.us", "@newsletter", "@broadcast")):
-        return None
-    digits = re.sub(r"\D", "", value.split("@")[0].split(":")[0])
-    return f"+{digits}" if 7 <= len(digits) <= 15 else None
-
-
 def quoted_stanza(meta) -> str | None:
     """Id of the quoted message: protobuf field 5 (tag 0x2a) at the start of ZMETADATA."""
-    if not isinstance(meta, bytes) or len(meta) < 3 or meta[0] != 0x2A:
+    if not isinstance(meta, bytes) or len(meta) < 3 or meta[0] != 0x2A or meta[1] > 127:
         return None
     raw = meta[2:2 + meta[1]]
-    if meta[1] > 127 or len(raw) != meta[1]:
-        return None
-    try:
-        text = raw.decode("ascii")
-    except UnicodeDecodeError:
-        return None
-    return text if text.isalnum() else None
+    return raw.decode("ascii") if len(raw) == meta[1] and raw.isalnum() else None
 
 
 def _like(text: str) -> str:
@@ -117,8 +114,11 @@ def _marks(values) -> str:
 
 
 class Store:
-    def __init__(self, root: Path):
-        self.root = Path(root)
+    def __init__(self, root: Path, country_code: str = "972"):
+        self.root, self.country_code = Path(root), country_code
+        self._people: tuple[tuple, People] | None = None
+
+    # --- opening
 
     @contextmanager
     def _open(self, name: str):
@@ -132,21 +132,22 @@ class Store:
             raise StoreError("macOS blocked access to WhatsApp's data. Give Full Disk Access to Claude "
                              "(System Settings > Privacy & Security > Full Disk Access), then restart Claude. "
                              "Run wa_status for the exact program to add if that is not enough.") from None
-        tmp = None
-        con = None
+        tmp = con = None
         try:
             try:
-                con = self._connect(path)
-            except sqlite3.OperationalError:
-                # The live write-ahead log could not be opened read-only: work on a private copy.
+                con = self._connect(path, self._read_only_options(path))
+            except sqlite3.DatabaseError:
+                # The live write-ahead log couldn't be read in place: work on a private copy.
                 tmp = tempfile.TemporaryDirectory(prefix="wa-mcp-")
-                for suffix in ("", "-wal"):
-                    src = path.with_name(path.name + suffix)
-                    if src.exists():
-                        shutil.copyfile(src, Path(tmp.name) / src.name)
-                con = self._connect(Path(tmp.name) / path.name, mode="rw")
+                copy = Path(tmp.name) / path.name
+                shutil.copyfile(path, copy)
+                try:
+                    shutil.copyfile(f"{path}-wal", f"{copy}-wal")
+                except FileNotFoundError:
+                    pass
+                con = self._connect(copy, "mode=rw")
             yield con
-        except sqlite3.DatabaseError as exc:
+        except (sqlite3.DatabaseError, OSError) as exc:
             raise StoreError(f"could not read {name}: {exc}. Run `wa-mcp doctor` to check the database layout.") from exc
         finally:
             if con is not None:
@@ -155,8 +156,19 @@ class Store:
                 tmp.cleanup()
 
     @staticmethod
-    def _connect(path: Path, mode: str = "ro") -> sqlite3.Connection:
-        con = sqlite3.connect(f"file:{quote(str(path))}?mode={mode}", uri=True, timeout=5)
+    def _read_only_options(path: Path) -> str:
+        """Plain mode=ro still creates -wal and -shm files next to the database, so be stricter.
+
+        While WhatsApp runs, both files exist and can be read as they are. When it is closed
+        there is no log, and the database can be read as an unchanging file.
+        """
+        if Path(f"{path}-wal").exists():
+            return "mode=ro&readonly_shm=1"
+        return "mode=ro&immutable=1"
+
+    @staticmethod
+    def _connect(path: Path, options: str) -> sqlite3.Connection:
+        con = sqlite3.connect(f"file:{quote(str(path))}?{options}", uri=True, timeout=5)
         try:
             con.row_factory = sqlite3.Row
             con.execute("PRAGMA query_only = ON")
@@ -170,9 +182,11 @@ class Store:
     def _cols(con, table: str) -> set[str]:
         return {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}
 
+    # --- health
+
     def missing(self) -> list[str]:
         """Required tables and columns that this WhatsApp version doesn't have."""
-        with self._open("ChatStorage.sqlite") as con:
+        with self._open(CHATS_DB) as con:
             out = []
             for table, need in REQUIRED.items():
                 have = self._cols(con, table)
@@ -180,52 +194,66 @@ class Store:
             return out
 
     def stats(self) -> dict:
-        with self._open("ChatStorage.sqlite") as con:
+        with self._open(CHATS_DB) as con:
             r = con.execute("SELECT count(*) n, min(ZMESSAGEDATE) lo, max(ZMESSAGEDATE) hi FROM ZWAMESSAGE WHERE ZMESSAGEDATE > 0").fetchone()
-            chats = con.execute("SELECT count(*) FROM ZWACHATSESSION").fetchone()[0]
-            return {"messages": r["n"], "chats": chats, "oldest": from_core(r["lo"]), "newest": from_core(r["hi"])}
+            return {"messages": r["n"], "oldest": from_core(r["lo"]), "newest": from_core(r["hi"])}
 
     # --- people
 
-    def contacts(self) -> list[dict]:
-        """Address book as WhatsApp sees it: name, phone, jid, lid. Empty if unavailable."""
+    def people(self) -> People:
+        """Contacts and the private-id-to-phone map. Cached until WhatsApp changes either database."""
+        stamp = []
+        for name in (CONTACTS_DB, LID_DB):
+            for suffix in ("", "-wal"):
+                try:
+                    st = (self.root / (name + suffix)).stat()
+                    stamp.append((st.st_mtime_ns, st.st_size))
+                except OSError:
+                    stamp.append(None)
+        cached = self._people
+        if cached and cached[0] == tuple(stamp) and not cached[1].problem:
+            return cached[1]
+        people = self._load_people()
+        self._people = (tuple(stamp), people)
+        return people
+
+    def _load_people(self) -> People:
+        out = People()
         try:
-            with self._open("ContactsV2.sqlite") as con:
+            with self._open(CONTACTS_DB) as con:
                 cols = self._cols(con, "ZWAADDRESSBOOKCONTACT")
                 if "ZFULLNAME" not in cols:
-                    return []
-                pick = [c for c in ("ZFULLNAME", "ZPHONENUMBER", "ZWHATSAPPID", "ZLID") if c in cols]
-                rows = con.execute(f"SELECT {','.join(pick)} FROM ZWAADDRESSBOOKCONTACT WHERE ZFULLNAME IS NOT NULL")
-                out = []
-                for r in rows:
-                    d = {c: r[c] for c in pick}
-                    out.append({"name": d["ZFULLNAME"], "jid": d.get("ZWHATSAPPID"), "lid": d.get("ZLID"),
-                                "phone": phone_from(d.get("ZWHATSAPPID")) or phone_from(d.get("ZPHONENUMBER"))})
-                return out
-        except StoreError:
-            return []
-
-    def lid_phones(self) -> dict[str, str]:
-        """Private '@lid' ids mapped to phone numbers, where WhatsApp knows them."""
-        out = {c["lid"]: c["phone"] for c in self.contacts() if c["lid"] and c["phone"]}
-        try:
-            with self._open("LID.sqlite") as con:
-                phone_cols = [c for c in self._cols(con, "ZWAZACCOUNT") if "PHONE" in c]
-                if phone_cols:
-                    for r in con.execute("SELECT * FROM ZWAZACCOUNT"):
-                        lid = next((v for v in tuple(r) if isinstance(v, str) and v.endswith("@lid")), None)
-                        phone = next((p for p in (phone_from(str(r[c])) for c in phone_cols if r[c]) if p), None)
+                    out.problem = "WhatsApp's contacts layout changed (ZWAADDRESSBOOKCONTACT.ZFULLNAME is missing); wa-mcp needs an update."
+                else:
+                    pick = ", ".join(c if c in cols else f"NULL AS {c}" for c in ("ZFULLNAME", "ZPHONENUMBER", "ZWHATSAPPID", "ZLID"))
+                    for r in con.execute(f"SELECT {pick} FROM ZWAADDRESSBOOKCONTACT"):
+                        jid, raw = r["ZWHATSAPPID"], str(r["ZPHONENUMBER"] or "")
+                        phone = phone_from_jid(jid) or international(raw, self.country_code)
+                        lid = r["ZLID"] or (jid if jid and jid.endswith("@lid") else None)
                         if lid and phone:
-                            out[lid] = phone
+                            out.phone_by_lid[lid] = phone
+                        if r["ZFULLNAME"]:
+                            out.contacts.append(Contact(one_line(r["ZFULLNAME"]), phone, one_line(raw), jid, lid))
+        except StoreError as exc:
+            out.problem = str(exc)
+        try:
+            with self._open(LID_DB) as con:
+                phone_cols = [c for c in self._cols(con, "ZWAZACCOUNT") if "PHONE" in c]
+                for r in con.execute("SELECT * FROM ZWAZACCOUNT") if phone_cols else ():
+                    lid = next((v for v in tuple(r) if isinstance(v, str) and v.endswith("@lid")), None)
+                    phone = next(filter(None, (phone_from_jid(str(r[c]).lstrip("+")) for c in phone_cols if r[c])), None)
+                    if lid and phone:
+                        out.phone_by_lid[lid] = phone
         except StoreError:
-            pass
+            pass  # optional: without it, some people have no known phone number
+        out.lid_by_phone = {phone: lid for lid, phone in out.phone_by_lid.items()}
         return out
 
     # --- chats
 
     def chats(self) -> list[Chat]:
-        lids = self.lid_phones()
-        with self._open("ChatStorage.sqlite") as con:
+        people = self.people()
+        with self._open(CHATS_DB) as con:
             cols = self._cols(con, "ZWACHATSESSION")
             where = " AND ".join(["ZCONTACTJID IS NOT NULL"] + [f"IFNULL({c},0)=0" for c in ("ZREMOVED", "ZHIDDEN") if c in cols])
             archived = "ZARCHIVED" if "ZARCHIVED" in cols else "0"
@@ -237,49 +265,53 @@ class Store:
             jid = r["ZCONTACTJID"]
             if jid_kind(jid) == "other":  # status updates and broadcast lists
                 continue
-            phone = lids.get(jid) or phone_from(jid)
-            out.append(Chat(r["Z_PK"], jid, r["ZPARTNERNAME"] or phone or jid, phone, r["ZUNREADCOUNT"] or 0,
-                            from_core(r["ZLASTMESSAGEDATE"]), bool(r["archived"])))
+            is_lid = jid.endswith("@lid")
+            phone = people.phone_by_lid.get(jid) if is_lid else phone_from_jid(jid)
+            lid = jid if is_lid else people.lid_by_phone.get(phone)
+            out.append(Chat(r["Z_PK"], jid, one_line(r["ZPARTNERNAME"]) or phone or jid, phone, lid,
+                            r["ZUNREADCOUNT"] or 0, from_core(r["ZLASTMESSAGEDATE"]), bool(r["archived"])))
         return out
 
     def members(self, chat_pk: int) -> list[dict]:
-        with self._open("ChatStorage.sqlite") as con:
+        with self._open(CHATS_DB) as con:
             cols = self._cols(con, "ZWAGROUPMEMBER")
             active = " AND IFNULL(ZISACTIVE,1)=1" if "ZISACTIVE" in cols else ""
-            names = self._push_names(con)
             rows = con.execute(f"SELECT * FROM ZWAGROUPMEMBER WHERE ZCHATSESSION=?{active}", (chat_pk,)).fetchall()
-            return [{"name": self._member_name(r, names), "admin": bool(r["ZISADMIN"]) if "ZISADMIN" in cols else False} for r in rows]
+            names = self._member_names(con, rows)
+            return [{"name": names[r["Z_PK"]], "admin": "ZISADMIN" in cols and bool(r["ZISADMIN"])} for r in rows]
 
-    def _push_names(self, con) -> dict[str, str]:
-        if not {"ZJID", "ZPUSHNAME"} <= self._cols(con, "ZWAPROFILEPUSHNAME"):
-            return {}
-        return {r["ZJID"]: r["ZPUSHNAME"] for r in con.execute("SELECT ZJID, ZPUSHNAME FROM ZWAPROFILEPUSHNAME") if r["ZPUSHNAME"]}
-
-    @staticmethod
-    def _member_name(row, push: dict[str, str]) -> str:
-        keys = row.keys()
-        for col in ("ZCONTACTNAME", "ZFIRSTNAME"):
-            if col in keys and row[col]:
-                return row[col]
-        jid = row["ZMEMBERJID"] or ""
-        return push.get(jid) or phone_from(jid) or jid.split("@")[0] or "?"
+    def _member_names(self, con, rows) -> dict[int, str]:
+        """Best name per group member: saved name, then the name they chose (marked ~), then the phone number."""
+        people = self.people()
+        out, unnamed = {}, {}
+        for r in rows:
+            keys = r.keys()
+            name = next((one_line(r[c]) for c in ("ZCONTACTNAME", "ZFIRSTNAME") if c in keys and r[c]), "")
+            if name:
+                out[r["Z_PK"]] = name
+            else:
+                unnamed[r["Z_PK"]] = r["ZMEMBERJID"] or ""
+        push = {}
+        if unnamed and {"ZJID", "ZPUSHNAME"} <= self._cols(con, "ZWAPROFILEPUSHNAME"):
+            jids = sorted(set(unnamed.values()))
+            for r in con.execute(f"SELECT ZJID, ZPUSHNAME FROM ZWAPROFILEPUSHNAME WHERE ZJID IN ({_marks(jids)})", jids):
+                push[r["ZJID"]] = one_line(r["ZPUSHNAME"])
+        for pk, jid in unnamed.items():
+            chosen = f"~{push[jid]}" if push.get(jid) else None
+            out[pk] = chosen or phone_from_jid(jid) or people.phone_by_lid.get(jid) or jid.split("@")[0] or "?"
+        return out
 
     # --- messages
 
     def messages(self, chat_pks: list[int], *, limit: int, since=None, until=None, before_id: int | None = None,
-                 query: str | None = None, kind: str | None = None, from_me: bool | None = None,
-                 only_id: int | None = None) -> list[Message]:
-        """Newest `limit` matching messages, returned oldest first."""
+                 after_id: int | None = None, only_id: int | None = None, query: str | None = None,
+                 kinds: list[str] | None = None, from_me: bool | None = None) -> list[Message]:
+        """Up to `limit` matching messages, oldest first: the newest ones, or the first ones after `after_id`."""
         if not chat_pks:
             return []
-        with self._open("ChatStorage.sqlite") as con:
-            mcols, dcols = self._cols(con, "ZWAMESSAGE"), self._cols(con, "ZWAMEDIAITEM")
-            has_stanza = "ZSTANZAID" in mcols
-
-            def media(col, alias):
-                return f"d.{col} AS {alias}" if col in dcols else f"NULL AS {alias}"
-
-            where, args = [f"m.ZCHATSESSION IN ({_marks(chat_pks)})"], list(chat_pks)
+        with self._open(CHATS_DB) as con:
+            dcols = self._cols(con, "ZWAMEDIAITEM")
+            where, args = [f"m.ZCHATSESSION IN ({_marks(chat_pks)})", f"IFNULL(m.ZMESSAGETYPE,0) <> {GROUP_EVENT}"], list(chat_pks)
 
             def add(sql, *values):
                 where.append(sql)
@@ -289,44 +321,63 @@ class Store:
                 add("m.ZMESSAGEDATE >= ?", to_core(since))
             if until:
                 add("m.ZMESSAGEDATE < ?", to_core(until))
-            if before_id is not None:
-                add("(m.ZMESSAGEDATE, m.Z_PK) < (SELECT ZMESSAGEDATE, Z_PK FROM ZWAMESSAGE WHERE Z_PK=?)", before_id)
-            if query:
-                title = " OR d.ZTITLE LIKE ? ESCAPE '\\'" if "ZTITLE" in dcols else ""
-                add(f"(m.ZTEXT LIKE ? ESCAPE '\\'{title})", *[_like(query)] * (2 if title else 1))
-            if kind:
-                add("m.ZMESSAGETYPE = ?", MEDIA_TYPES[kind])
-            if from_me is not None:
-                add("m.ZISFROMME = ?", int(from_me))
+            for op, anchor in (("<", before_id), (">", after_id)):
+                if anchor is not None:
+                    add(f"(m.ZMESSAGEDATE, m.Z_PK) {op} (SELECT ZMESSAGEDATE, Z_PK FROM ZWAMESSAGE WHERE Z_PK=?)", anchor)
             if only_id is not None:
                 add("m.Z_PK = ?", only_id)
-            rows = con.execute(
-                f"SELECT m.Z_PK, m.ZCHATSESSION, m.ZISFROMME, m.ZMESSAGEDATE, m.ZMESSAGETYPE, m.ZTEXT, m.ZGROUPMEMBER, "
-                f"{media('ZMEDIALOCALPATH', 'path')}, {media('ZTITLE', 'title')}, {media('ZFILESIZE', 'size')}, "
-                f"{media('ZMOVIEDURATION', 'duration')}, {media('ZMETADATA', 'meta')} "
-                f"FROM ZWAMESSAGE m LEFT JOIN ZWAMEDIAITEM d ON d.Z_PK = m.ZMEDIAITEM "
-                f"WHERE {' AND '.join(where)} ORDER BY m.ZMESSAGEDATE DESC, m.Z_PK DESC LIMIT ?", (*args, limit)).fetchall()
+            if query and "ZTITLE" in dcols:
+                add("(m.ZTEXT LIKE ? ESCAPE '\\' OR d.ZTITLE LIKE ? ESCAPE '\\')", _like(query), _like(query))
+            elif query:
+                add("m.ZTEXT LIKE ? ESCAPE '\\'", _like(query))
+            if kinds:
+                add(f"m.ZMESSAGETYPE IN ({_marks(kinds)})", *(MEDIA_TYPES[k] for k in kinds))
+            if from_me is not None:
+                add("m.ZISFROMME = ?", int(from_me))
+            order = "ASC" if after_id is not None else "DESC"
+            return self._fetch(con, dcols, " AND ".join(where), args, order, limit)
 
-            member_ids = sorted({r["ZGROUPMEMBER"] for r in rows if r["ZGROUPMEMBER"]})
-            names: dict[int, str] = {}
-            if member_ids:
-                push = self._push_names(con)
-                for g in con.execute(f"SELECT * FROM ZWAGROUPMEMBER WHERE Z_PK IN ({_marks(member_ids)})", member_ids):
-                    names[g["Z_PK"]] = self._member_name(g, push)
+    def last_messages(self, chat_pks: list[int]) -> dict[int, Message]:
+        """The newest message of each chat."""
+        with self._open(CHATS_DB) as con:
+            dcols = self._cols(con, "ZWAMEDIAITEM")
+            out = {}
+            for pk in chat_pks:
+                for m in self._fetch(con, dcols, f"m.ZCHATSESSION = ? AND IFNULL(m.ZMESSAGETYPE,0) <> {GROUP_EVENT}", [pk], "DESC", 1):
+                    out[pk] = m
+            return out
 
-            out = []
-            for r in rows:
-                reply = None
-                stanza = quoted_stanza(r["meta"]) if has_stanza else None
-                if stanza:
-                    hit = con.execute("SELECT Z_PK FROM ZWAMESSAGE WHERE ZCHATSESSION=? AND ZSTANZAID=?", (r["ZCHATSESSION"], stanza)).fetchone()
-                    reply = hit["Z_PK"] if hit else None
-                mtype = r["ZMESSAGETYPE"] or 0
-                out.append(Message(
-                    r["Z_PK"], r["ZCHATSESSION"], bool(r["ZISFROMME"]), from_core(r["ZMESSAGEDATE"]),
-                    KINDS.get(mtype, f"type-{mtype}"), r["ZTEXT"] or "", names.get(r["ZGROUPMEMBER"], ""),
-                    r["path"], r["title"] or "", int(r["size"] or 0), int(r["duration"] or 0), reply))
-            return out[::-1]
+    def _fetch(self, con, dcols: set[str], where: str, args: list, order: str, limit: int) -> list[Message]:
+        media = ", ".join(f"d.{c}" if c in dcols else f"NULL AS {c}" for c in ("ZMEDIALOCALPATH", "ZTITLE", "ZMOVIEDURATION", "ZMETADATA"))
+        rows = con.execute(
+            f"SELECT m.Z_PK, m.ZCHATSESSION, m.ZISFROMME, m.ZMESSAGEDATE, m.ZMESSAGETYPE, m.ZTEXT, m.ZGROUPMEMBER, {media} "
+            f"FROM ZWAMESSAGE m LEFT JOIN ZWAMEDIAITEM d ON d.Z_PK = m.ZMEDIAITEM "
+            f"WHERE {where} ORDER BY m.ZMESSAGEDATE {order}, m.Z_PK {order} LIMIT ?", (*args, limit)).fetchall()
+        if order == "DESC":
+            rows.reverse()
+
+        member_ids = sorted({r["ZGROUPMEMBER"] for r in rows if r["ZGROUPMEMBER"]})
+        names = {}
+        if member_ids:
+            names = self._member_names(con, con.execute(
+                f"SELECT * FROM ZWAGROUPMEMBER WHERE Z_PK IN ({_marks(member_ids)})", member_ids).fetchall())
+
+        quotes = {r["Z_PK"]: (r["ZCHATSESSION"], stanza) for r in rows if (stanza := quoted_stanza(r["ZMETADATA"]))}
+        targets = {}
+        if quotes and "ZSTANZAID" in self._cols(con, "ZWAMESSAGE"):
+            chats, stanzas = (sorted(set(v)) for v in zip(*quotes.values()))
+            for r in con.execute(f"SELECT Z_PK, ZCHATSESSION, ZSTANZAID FROM ZWAMESSAGE WHERE ZCHATSESSION IN ({_marks(chats)}) "
+                                 f"AND ZSTANZAID IN ({_marks(stanzas)})", (*chats, *stanzas)):
+                targets[(r["ZCHATSESSION"], r["ZSTANZAID"])] = r["Z_PK"]
+
+        out = []
+        for r in rows:
+            mtype = r["ZMESSAGETYPE"] or 0
+            out.append(Message(
+                r["Z_PK"], r["ZCHATSESSION"], bool(r["ZISFROMME"]), from_core(r["ZMESSAGEDATE"]),
+                KINDS.get(mtype, f"type-{mtype}"), r["ZTEXT"] or "", names.get(r["ZGROUPMEMBER"], ""),
+                r["ZMEDIALOCALPATH"], one_line(r["ZTITLE"]), int(r["ZMOVIEDURATION"] or 0), targets.get(quotes.get(r["Z_PK"]))))
+        return out
 
     def media_file(self, msg: Message) -> Path:
         """Local file of a message, confined to WhatsApp's own Message folder."""

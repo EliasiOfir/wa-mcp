@@ -12,118 +12,159 @@ import json
 import os
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Callable
 
 from . import config as C
 from .acl import Acl, ChatRef
 from .mac import Mac, MacError
+from .util import clip
 
 SNOOZE = dt.timedelta(minutes=10)
+KEEP_OPENED = dt.timedelta(hours=24)  # so the text can be recovered if the draft was lost
+STALE = dt.timedelta(minutes=15)  # longer than one unanswered dialog
+
+
+def utcnow() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def _iso(value: dt.datetime) -> str:
+    return value.astimezone(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def _write_private(path: Path, data) -> None:
+    tmp = path.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False)
+    os.replace(tmp, path)
 
 
 class Queue:
     def __init__(self, path: Path):
         self.path = path
+        self.status_path = path.with_name("due-status.json")
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     @contextmanager
-    def _locked(self):
+    def _edit(self):
+        """Read, let the caller change, and write back under a lock shared by the server and the job."""
         fd = os.open(self.path.with_suffix(".lock"), os.O_RDWR | os.O_CREAT, 0o600)
         with os.fdopen(fd, "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            yield
+            data = self._read()
+            yield data
+            _write_private(self.path, data)
 
     def _read(self) -> dict:
-        return json.loads(self.path.read_text()) if self.path.exists() else {"next": 1, "items": []}
-
-    def _write(self, data: dict) -> None:
-        tmp = self.path.with_suffix(".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as fh:
-            json.dump(data, fh, ensure_ascii=False)
-        os.replace(tmp, self.path)
+        try:
+            return json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {"next": 1, "items": []}
 
     def items(self) -> list[dict]:
-        with self._locked():
-            return sorted(self._read()["items"], key=lambda i: i["at"])
+        return sorted(self._read()["items"], key=lambda i: i["at"])  # writes replace the file, so this needs no lock
 
     def get(self, item_id: int) -> dict | None:
         return next((i for i in self.items() if i["id"] == item_id), None)
 
     def add(self, chat: ChatRef, text: str, at: dt.datetime, file: Path | None) -> int:
-        with self._locked():
-            data = self._read()
+        with self._edit() as data:
             item_id = data["next"]
             data["next"] += 1
             data["items"].append({
-                "id": item_id, "jid": chat.jid, "title": chat.title, "phone": chat.phone, "text": text,
-                "file": str(file) if file else None, "at": at.astimezone(dt.timezone.utc).isoformat()})
-            self._write(data)
+                "id": item_id, "jid": chat.jid, "title": chat.title, "phone": chat.phone, "lid": chat.lid,
+                "text": text, "file": str(file) if file else None, "at": _iso(at), "opened": None})
             return item_id
 
     def remove(self, item_id: int) -> bool:
-        with self._locked():
-            data = self._read()
-            keep = [i for i in data["items"] if i["id"] != item_id]
-            found = len(keep) < len(data["items"])
-            data["items"] = keep
-            self._write(data)
-            return found
+        with self._edit() as data:
+            before = len(data["items"])
+            data["items"] = [i for i in data["items"] if i["id"] != item_id]
+            return len(data["items"]) < before
 
-    def postpone(self, item_id: int, at: dt.datetime) -> None:
-        with self._locked():
-            data = self._read()
+    def update(self, item_id: int, **changes: dt.datetime) -> None:
+        with self._edit() as data:
             for i in data["items"]:
                 if i["id"] == item_id:
-                    i["at"] = at.astimezone(dt.timezone.utc).isoformat()
-            self._write(data)
+                    i.update({k: _iso(v) for k, v in changes.items()})
+
+    # --- health of the background job
+
+    def report(self, error: str | None, now: dt.datetime) -> None:
+        _write_private(self.status_path, {"ran": _iso(now), "error": error})
+
+    def job_problem(self, now: dt.datetime | None = None) -> str | None:
+        """Why scheduled drafts might not be offered, or None when the job is healthy."""
+        try:
+            status = json.loads(self.status_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return "the reminder job has not run yet; run scripts/install.sh"
+        if status["error"]:
+            return f"the reminder job failed: {status['error']}"
+        if (now or utcnow()) - dt.datetime.fromisoformat(status["ran"]) > STALE:
+            return "the reminder job has stopped; run scripts/install.sh again"
+        return None
 
 
 def item_chat(item: dict) -> ChatRef:
-    return ChatRef(item["jid"], item["title"], item["phone"])
+    return ChatRef(item["jid"], item["title"], item["phone"], item.get("lid"))
 
 
-def compose(mac: Mac, chat: ChatRef, text: str, file: Path | None) -> str:
-    """Put a draft in front of the user. Returns what they need to do next."""
+def next_step(chat: ChatRef, file: Path | None) -> str:
+    """What the user does after the draft opens."""
+    if chat.phone:
+        step = f"The text goes into the message box of '{chat.title}'. Review it and press send."
+    else:
+        step = f"WhatsApp can't pre-fill this chat, so the text is copied: open '{chat.title}', paste, review and send."
+    return step + (f" Drag {file.name} in from the Finder window." if file else "")
+
+
+def compose(mac: Mac, chat: ChatRef, text: str, file: Path | None) -> None:
+    """Put a draft in front of the user. Never sends."""
     if file:
         mac.reveal(file)
     if chat.phone:
         mac.prefill(chat.phone, text)
-        done = f"Draft is in the message box of '{chat.title}'. Not sent: review it and press send."
     else:
         mac.copy(text)
         mac.open_whatsapp()
-        done = f"Text copied and WhatsApp opened. WhatsApp can't pre-fill this chat: open '{chat.title}', paste, review and send."
-    return done + (f" Drag {file.name} in from the Finder window." if file else "")
 
 
-def run_due(cfg: C.Config, queue: Queue, acl: Acl, holy, mac: Mac, audit, now=lambda: dt.datetime.now(dt.timezone.utc)) -> None:
+def run_due(cfg: C.Config, queue: Queue, acl: Acl, holy, mac: Mac, audit, now: Callable[[], dt.datetime] = utcnow) -> str | None:
+    """Offer every due draft. One failure never blocks the others. Returns the last error, if any."""
+    problem = None
     for item in queue.items():
-        moment = now()
-        if dt.datetime.fromisoformat(item["at"]) > moment:
+        moment, chat = now(), item_chat(item)
+        if item.get("opened"):
+            if moment - dt.datetime.fromisoformat(item["opened"]) > KEEP_OPENED:
+                queue.remove(item["id"])
             continue
-        if holy(moment):  # the Mac woke up late: wait until Shabbat or Yom Tov is over
+        at = dt.datetime.fromisoformat(item["at"])
+        if at > moment or holy(moment):  # not due, or the Mac woke up on Shabbat or Yom Tov: wait until it is over
             continue
-        chat = item_chat(item)
         if not acl.can(chat, C.SCHEDULE):
             queue.remove(item["id"])
             audit.log("due", chat_id=chat.jid, ok=False, outcome="permission_removed")
             continue
-        due = dt.datetime.fromisoformat(item["at"]).astimezone(holy.tz)
-        answer = mac.ask_due(f"To: {chat.title}\nDue: {due:%a %d/%m %H:%M}\n\n{item['text'][:600]}")
-        if queue.get(item["id"]) is None:  # cancelled while the dialog was open
-            continue
-        if answer == "Open draft" and not holy(now()):
-            file = Path(item["file"]) if item["file"] else None
-            try:
-                compose(mac, chat, item["text"], file if file and file.is_file() else None)
-            except MacError:
-                queue.postpone(item["id"], now() + SNOOZE)
-                audit.log("due", chat_id=chat.jid, ok=False, outcome="open_failed")
+        file = cfg.media.upload(item["file"]) if item["file"] else None
+        lost = f"\n\nThe file {Path(item['file']).name} is no longer in the upload folder." if item["file"] and not file else ""
+        try:
+            answer = mac.ask_due(f"To: {chat.title}\nDue: {at.astimezone(holy.tz):%a %d/%m %H:%M}\n\n"
+                                 f"{clip(item['text'], 600)}\n\n{next_step(chat, file)}{lost}")
+            if queue.get(item["id"]) is None:  # cancelled while the dialog was open
                 continue
-            queue.remove(item["id"])
-        elif answer == "Skip":
-            queue.remove(item["id"])
-        else:
-            answer = "Snooze"
-            queue.postpone(item["id"], now() + SNOOZE)
-        audit.log("due", chat_id=chat.jid, outcome=answer)
+            if answer == "Open draft" and not holy(now()):
+                compose(mac, chat, item["text"], file)
+                queue.update(item["id"], opened=now())
+            elif answer == "Skip":
+                queue.remove(item["id"])
+            else:
+                answer = "Snooze"
+                queue.update(item["id"], at=now() + SNOOZE)
+            audit.log("due", chat_id=chat.jid, outcome=answer)
+        except MacError as exc:
+            problem = str(exc)
+            queue.update(item["id"], at=now() + SNOOZE)
+            audit.log("due", chat_id=chat.jid, ok=False, outcome="failed")
+    return problem

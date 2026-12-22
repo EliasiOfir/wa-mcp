@@ -66,6 +66,8 @@ def make_db(root):
         (30, TEAM, 0, t + 100, 0, "Deploy at noon", 1, None, "S30"),
         (31, TEAM, 0, t + 110, 0, "ok", 2, None, "S31"),
         (32, TEAM, 0, t + 120, 77, None, 2, None, "S32"),
+        (33, TEAM, 0, t + 130, 6, "joined", 2, None, "S33"),
+        (40, LID, 0, t + 10, 0, "Hello from a private id", None, None, "S40"),
     ])
     con.commit()
     con.close()
@@ -79,6 +81,13 @@ def make_db(root):
     con.close()
 
 
+def add_contact_row(root, name, phone=None, jid=None, lid=None):
+    con = sqlite3.connect(root / "ContactsV2.sqlite")
+    con.execute("INSERT INTO ZWAADDRESSBOOKCONTACT (ZFULLNAME, ZPHONENUMBER, ZWHATSAPPID, ZLID) VALUES (?,?,?,?)", (name, phone, jid, lid))
+    con.commit()
+    con.close()
+
+
 class FakeMac(Mac):
     """Real argument building; records commands instead of running them."""
 
@@ -88,7 +97,11 @@ class FakeMac(Mac):
 
     def _exec(self, args, *, stdin=None, timeout=30):
         self.calls.append((args, stdin))
-        return self.answer if "display dialog" in " ".join(args) else ""
+        if "display dialog" not in " ".join(args):
+            return ""
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
 
 
 @pytest.fixture
@@ -108,6 +121,6 @@ def make(tmp_path, root):
         out.mkdir(exist_ok=True)
         (out / "deck.pdf").write_text("x")
         cfg.media.upload_dirs = [out]
-        return Service(cfg, Store(root), Acl(cfg.acl), Audit(cfg.audit_path), HolyTimeChecker(cfg.schedule),
+        return Service(cfg, Store(root, cfg.default_country_code), Acl(cfg.acl), Audit(cfg.audit_path), HolyTimeChecker(cfg.schedule),
                        Queue(cfg.queue_path), FakeMac(), **kw)
     return _make

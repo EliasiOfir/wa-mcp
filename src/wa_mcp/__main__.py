@@ -1,57 +1,93 @@
-"""CLI: `wa-mcp serve`, `wa-mcp doctor`, `wa-mcp check`, `wa-mcp due`."""
+"""CLI: `wa-mcp check`, `wa-mcp doctor`, `wa-mcp model`, and for Claude and launchd `serve` and `due`."""
 
 from __future__ import annotations
 
 import argparse
-import asyncio
 import logging
 import sys
 
 from . import config as C
-from .acl import Acl
-from .holy_time import HolyTimeChecker
-from .mac import Mac
-from .queue import Queue, run_due
-from .service import Service
-from .store import Store
-from .util import Audit
+from .queue import Queue, run_due, utcnow
+from .runtime import Runtime
+from .service import ref
+from .store import StoreError
+from .transcribe import TranscribeError, download
 
 
-def make_service(cfg: C.Config) -> Service:
-    return Service(cfg, Store(cfg.whatsapp_dir), Acl(cfg.acl), Audit(cfg.audit_path),
-                   HolyTimeChecker(cfg.schedule), Queue(cfg.queue_path), Mac())
+def cmd_serve(runtime: Runtime) -> int:
+    import asyncio
+
+    from .server import build
+
+    logging.basicConfig(level=logging.WARNING, stream=sys.stderr)  # stdout belongs to MCP
+    asyncio.run(build(runtime.service).run_stdio_async())
+    return 0
 
 
-def cmd_check(cfg: C.Config) -> None:
-    print(f"capabilities: {sorted(cfg.acl.capabilities)}")
-    print(f"default chat permissions: {sorted(cfg.acl.default)}")
-    for r in cfg.acl.chats:
-        print(f"  {r.match}: {sorted(r.permissions) or 'hidden'}")
-    print(f"upload dirs: {[str(p) for p in cfg.media.upload_dirs] or 'none (attachments off)'}")
-    print(f"schedule: lead {cfg.schedule.min_lead_minutes} min, max {cfg.schedule.max_days_ahead} days, "
-          f"Shabbat/Yom Tov block {'on' if cfg.schedule.block_shabbat_and_holidays else 'OFF'}")
+def cmd_check(runtime: Runtime) -> int:
+    """Validate and print the settings, without touching WhatsApp's data."""
+    s = runtime.service()
+    cfg, acl = s.cfg, s.acl
+    print(f"Default chat permissions: {', '.join(sorted(acl.default)) or 'none (every chat hidden)'}")
+    for raw, _, _, permissions in acl.rules:
+        print(f"  {raw}: {', '.join(sorted(permissions)) or 'hidden'}")
+    print(f"Capabilities: {', '.join(sorted(acl.capabilities)) or 'none'}")
+    print(f"Upload folders: {', '.join(map(str, cfg.media.upload_dirs)) or 'none (attachments off)'}")
+    print(f"Scheduling: {cfg.schedule.min_lead_minutes} minutes to {cfg.schedule.max_days_ahead} days ahead, "
+          f"Shabbat and Yom Tov {'blocked' if cfg.schedule.block_shabbat_and_holidays else 'NOT blocked'}")
+    return 0
+
+
+def cmd_doctor(runtime: Runtime) -> int:
+    """Settings plus access to WhatsApp's data. For the user's own terminal: unlike wa_status, it may name hidden chats."""
+    cmd_check(runtime)
+    s = runtime.service()
+    status = s.wa_status()
+    print(status)
+    if not status.startswith("OK"):
+        return 1
+    chats = s.store.chats()
+    for raw in s.acl.unused([ref(c) for c in chats]):
+        print(f"Rule matches no chat: {raw}")
+    unknown = [c.title for c in chats if c.kind == "person" and not c.phone]
+    if unknown:
+        print(f"{len(unknown)} people have no known phone number. Hide them by title or jid, not by phone: {', '.join(unknown[:20])}")
+    return 0
+
+
+def cmd_due(runtime: Runtime) -> int:
+    """Run by launchd, where nobody sees output, so the result is stored for wa_status."""
+    queue = Queue(C.Config().queue_path)
+    try:
+        s = runtime.service()
+        queue = s.queue
+        queue.report(None, utcnow())
+        error = run_due(s.cfg, queue, s.acl, s.holy, s.mac, s.audit)
+    except Exception as exc:  # anything at all: a silent failure here means missed drafts
+        error = f"{type(exc).__name__}: {C.one_problem(exc)}"
+    queue.report(error, utcnow())
+    return 1 if error else 0
+
+
+def cmd_model(runtime: Runtime) -> int:
+    name = runtime.service().cfg.media.whisper_model
+    print(f"Downloading speech model '{name}' from Hugging Face...")
+    print(f"Ready: {download(name)}")
+    return 0
+
+
+COMMANDS = {"serve": cmd_serve, "check": cmd_check, "doctor": cmd_doctor, "model": cmd_model, "due": cmd_due}
 
 
 def main() -> None:
     p = argparse.ArgumentParser(prog="wa-mcp")
-    p.add_argument("command", choices=["serve", "doctor", "check", "due"])
+    p.add_argument("command", choices=list(COMMANDS))
     p.add_argument("--config", default=None, help=f"default {C.DEFAULT_CONFIG_PATH}")
     a = p.parse_args()
-    cfg = C.load(a.config)
-    service = make_service(cfg)
-    if a.command == "serve":
-        from .server import build
-
-        logging.basicConfig(level=logging.WARNING, stream=sys.stderr)  # stdout belongs to MCP
-        asyncio.run(build({"service": service}).run_stdio_async())
-    elif a.command == "doctor":
-        status = service.wa_status()
-        print(status)
-        raise SystemExit(0 if status.startswith("OK") else 1)
-    elif a.command == "check":
-        cmd_check(cfg)
-    elif a.command == "due":
-        run_due(cfg, service.queue, service.acl, service.holy, service.mac, service.audit)
+    try:
+        raise SystemExit(COMMANDS[a.command](Runtime(a.config)))
+    except (C.ConfigError, StoreError, TranscribeError) as exc:
+        raise SystemExit(f"wa-mcp: {exc}") from None
 
 
 if __name__ == "__main__":

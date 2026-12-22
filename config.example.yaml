@@ -1,4 +1,5 @@
 # Copy to ~/.config/wa-mcp/config.yaml. There are no secrets: wa-mcp has no WhatsApp login.
+# Changes apply to Claude's next request. A typo stops wa-mcp with an error until it is fixed.
 
 default_country_code: "972"   # used for numbers typed as 05x-xxxxxxx
 
@@ -7,12 +8,16 @@ acl:
   # 'schedule' is refused here on purpose: grant it per chat.
   default: [read, draft]
 
-  # First match wins. match: "+<phone>", "jid:<jid from wa_chat_info>" or "title:<exact title>".
-  # An empty permission list hides a chat from Claude completely.
+  # First match wins. An empty permission list hides a chat from Claude completely.
+  # match is one of:
+  #   "+<phone>"              best for people; keep the quotes
+  #   "jid:<jid>"             best for groups; wa_chat_info shows the jid
+  #   "title:<exact title>"   easy, but stops matching if the chat is renamed (any group admin can do that)
+  # Then run `wa-mcp doctor`: it lists rules that match no chat.
   chats: []
   #  - match: "+972501234567"
   #    permissions: [read, draft, schedule]
-  #  - match: "title:Family"
+  #  - match: "jid:120363000000000000@g.us"
   #    permissions: []
 
   # Account-wide switches.
@@ -30,7 +35,8 @@ media:
     - ~/Documents/wa-out
   image_max_px: 1024
   max_file_mb: 50
-  whisper_model: large-v3-turbo   # smaller and faster: small, medium
+  whisper_model: large-v3-turbo   # smaller and faster: small, medium. After changing it, run `wa-mcp model`
+  max_transcribe_minutes: 20
 
 schedule:
   min_lead_minutes: 10

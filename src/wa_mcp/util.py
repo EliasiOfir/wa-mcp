@@ -32,6 +32,17 @@ def clip(text: str, limit: int) -> str:
     return f"{text[:limit]}…[+{len(text) - limit} chars]"
 
 
+def excerpt(text: str, query: str, width: int) -> str:
+    """Up to `width` characters of `text` around the first match of `query`."""
+    text, query = " ".join((text or "").split()), " ".join(query.split())
+    if len(text) <= width:
+        return text
+    at = max(0, text.casefold().find(query.casefold()))
+    start = max(0, min(at - (width - len(query)) // 2, len(text) - width))
+    end = start + width
+    return ("…" if start else "") + text[start:end] + ("…" if end < len(text) else "")
+
+
 class Budget:
     """Stops adding lines once a response reaches its character budget."""
 

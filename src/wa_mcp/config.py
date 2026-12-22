@@ -1,10 +1,11 @@
-"""Config loading. Everything has a safe default."""
+"""Config loading. A typo is an error, never a silently ignored privacy rule."""
 
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import yaml
 
@@ -22,6 +23,10 @@ GLOBAL_CAPS = {CONTACTS_ADD, TRANSCRIBE}
 DEFAULT_CONFIG_PATH = Path("~/.config/wa-mcp/config.yaml").expanduser()
 APP_DIR = Path("~/Library/Application Support/wa-mcp").expanduser()
 WHATSAPP_DIR = Path("~/Library/Group Containers/group.net.whatsapp.WhatsApp.shared").expanduser()
+
+
+class ConfigError(ValueError):
+    """A problem in config.yaml, worded for the user."""
 
 
 def _p(value: str | os.PathLike) -> Path:
@@ -55,6 +60,17 @@ class MediaConfig:
     image_max_px: int = 1024
     max_file_mb: int = 50
     whisper_model: str = "large-v3-turbo"
+    max_transcribe_minutes: int = 20
+
+    def upload(self, path: str | os.PathLike) -> Path | None:
+        """The real path of a file inside an upload folder, or None. Symlinks out of the folder don't count."""
+        given = Path(path).expanduser()
+        dirs = [d.resolve() for d in self.upload_dirs]
+        for option in [given] if given.is_absolute() else [d / given for d in dirs]:
+            real = option.resolve()
+            if real.is_file() and any(real.is_relative_to(d) for d in dirs):
+                return real
+        return None
 
 
 @dataclass
@@ -82,48 +98,96 @@ class Config:
     queue_path: Path = APP_DIR / "scheduled.json"
 
 
-def _perms(values, allowed: set[str], where: str) -> set[str]:
-    got = set(values or [])
-    bad = got - allowed
-    if bad:
-        raise ValueError(f"{where}: unknown permission(s) {sorted(bad)}; allowed: {sorted(allowed)}")
+def _section(raw: dict, name: str) -> dict:
+    value = raw.get(name)
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ConfigError(f"{name}: expected a section with settings under it")
+    return value
+
+
+def _known(values: dict, allowed: set[str], where: str) -> None:
+    unknown = set(values) - allowed
+    if unknown:
+        raise ConfigError(f"{where}: unknown setting(s) {sorted(map(str, unknown))}; allowed: {sorted(allowed)}")
+
+
+def _list(value, where: str) -> list:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ConfigError(f"{where}: expected a list, for example [a, b]")
+    return value
+
+
+def _perms(value, allowed: set[str], where: str) -> set[str]:
+    got = set(map(str, _list(value, where)))
+    if got - allowed:
+        raise ConfigError(f"{where}: unknown permission(s) {sorted(got - allowed)}; allowed: {sorted(allowed)}")
     return got
 
 
 def _fill(target, values: dict, where: str) -> None:
-    for key, val in (values or {}).items():
-        if not hasattr(target, key):
-            raise ValueError(f"{where}.{key}: unknown setting")
-        setattr(target, key, val)
+    _known(values, set(vars(target)), where)
+    for key, value in values.items():
+        want = type(getattr(target, key))
+        if want is float and type(value) is int:
+            value = float(value)
+        if type(value) is not want:
+            raise ConfigError(f"{where}.{key}: expected {want.__name__}, got {value!r}")
+        if want is int and value < 0:
+            raise ConfigError(f"{where}.{key}: can't be negative")
+        setattr(target, key, value)
 
 
 def load(path: str | os.PathLike | None = None) -> Config:
     path = _p(path) if path else DEFAULT_CONFIG_PATH
-    raw = (yaml.safe_load(path.read_text()) or {}) if path.exists() else {}
-    unknown = set(raw) - {"whatsapp_dir", "default_country_code", "acl", "limits", "media", "schedule", "audit_path", "queue_path"}
-    if unknown:
-        raise ValueError(f"unknown section(s) in config: {sorted(unknown)}")
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except FileNotFoundError:
+        # Without the file, chats the user has hidden would become readable. Refuse instead.
+        raise ConfigError(f"no config at {path}. Run scripts/install.sh, or copy config.example.yaml there.") from None
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        raise ConfigError(f"can't read {path}: {one_problem(exc)}") from None
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{path}: expected settings, not {type(raw).__name__}")
 
     cfg = Config()
+    _known(raw, set(vars(cfg)), "config")
     for key in ("whatsapp_dir", "audit_path", "queue_path"):
         if key in raw:
             setattr(cfg, key, _p(raw[key]))
-    cfg.default_country_code = str(raw.get("default_country_code", cfg.default_country_code)).lstrip("+")
+    code = str(raw.get("default_country_code", cfg.default_country_code)).lstrip("+")
+    if not code.isdigit() or not 1 <= len(code) <= 3:
+        raise ConfigError(f"default_country_code: expected 1 to 3 digits, got {code!r}")
+    cfg.default_country_code = code
 
-    acl = raw.get("acl") or {}
+    acl = _section(raw, "acl")
+    _known(acl, {"default", "chats", "capabilities"}, "acl")
     if "default" in acl:
         cfg.acl.default = _perms(acl["default"], CHAT_PERMS, "acl.default")
         if SCHEDULE in cfg.acl.default:
-            raise ValueError("acl.default: grant 'schedule' per chat under acl.chats only")
+            raise ConfigError("acl.default: grant 'schedule' per chat under acl.chats only")
     if "capabilities" in acl:
         cfg.acl.capabilities = _perms(acl["capabilities"], GLOBAL_CAPS, "acl.capabilities")
-    for i, rule in enumerate(acl.get("chats") or []):
-        cfg.acl.chats.append(
-            ChatRule(match=str(rule["match"]), permissions=_perms(rule.get("permissions"), CHAT_PERMS, f"acl.chats[{i}]"))
-        )
+    for i, rule in enumerate(_list(acl.get("chats"), "acl.chats")):
+        where = f"acl.chats[{i}]"
+        if not isinstance(rule, dict) or set(rule) != {"match", "permissions"}:
+            raise ConfigError(f"{where}: expected exactly 'match' and 'permissions'")
+        cfg.acl.chats.append(ChatRule(str(rule["match"]), _perms(rule["permissions"], CHAT_PERMS, f"{where}.permissions")))
 
-    _fill(cfg.limits, raw.get("limits"), "limits")
-    _fill(cfg.media, raw.get("media"), "media")
-    cfg.media.upload_dirs = [_p(d) for d in cfg.media.upload_dirs or []]
-    _fill(cfg.schedule, raw.get("schedule"), "schedule")
+    _fill(cfg.limits, _section(raw, "limits"), "limits")
+    media = dict(_section(raw, "media"))
+    media["upload_dirs"] = [_p(d) for d in _list(media.get("upload_dirs"), "media.upload_dirs")]
+    _fill(cfg.media, media, "media")
+    _fill(cfg.schedule, _section(raw, "schedule"), "schedule")
+    try:
+        ZoneInfo(cfg.schedule.timezone)
+    except (KeyError, ValueError, OSError):
+        raise ConfigError(f"schedule.timezone: unknown time zone {cfg.schedule.timezone!r}") from None
     return cfg
+
+
+def one_problem(exc: Exception) -> str:
+    return " ".join(str(exc).split())[:300] or type(exc).__name__

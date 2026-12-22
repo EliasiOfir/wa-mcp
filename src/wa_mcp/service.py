@@ -10,11 +10,14 @@ from pathlib import Path
 
 from . import config as C
 from .acl import Acl, ChatRef
+from .ids import international, phone_from_jid
 from .mac import MAX_TEXT, Mac
-from .queue import Queue, compose
-from .store import MEDIA_TYPES, Chat, Message, Store, StoreError, phone_from
+from .queue import Queue, compose, item_chat, next_step, utcnow
+from .store import MEDIA_TYPES, Chat, Contact, Message, Store, StoreError
 from .transcribe import transcribe
-from .util import Audit, Budget, clip, local_time
+from .util import Audit, Budget, clip, excerpt, local_time
+
+SEARCH_EXCERPT = 300
 
 
 class ToolError(Exception):
@@ -22,7 +25,11 @@ class ToolError(Exception):
 
 
 def ref(chat: Chat) -> ChatRef:
-    return ChatRef(chat.jid, chat.title, chat.phone)
+    return ChatRef(chat.jid, chat.title, chat.phone, chat.lid)
+
+
+def between(value: int | None, default: int, top: int) -> int:
+    return max(1, min(default if value is None else value, top))
 
 
 class Service:
@@ -39,34 +46,24 @@ class Service:
     def _readable(self) -> list[Chat]:
         return [c for c in self.store.chats() if self.acl.can(ref(c), C.READ)]
 
-    def normalize_phone(self, value: str) -> str:
-        value = value.strip()
-        digits = re.sub(r"\D", "", value)
-        if value.startswith("00"):
-            digits = digits[2:]
-        elif not value.startswith("+") and digits.startswith("0"):
-            digits = self.cfg.default_country_code + digits[1:]
-        phone = phone_from("+" + digits)
-        if not phone:
-            raise ToolError(f"not a phone number: {value}")
-        return phone
+    def _phone(self, value: str) -> str | None:
+        """A number typed by the user; without a prefix it is taken as already international."""
+        return international(value, self.cfg.default_country_code) or phone_from_jid(re.sub(r"\D", "", value))
 
     def resolve(self, chat: str, perm: str) -> Chat:
         """Find one chat by id:<n>, phone or title. Hidden chats look as if they don't exist."""
-        chat = str(chat).strip()
-        chats = self._visible()
+        chat = " ".join(str(chat).split())
+        chats, want, hits = self._visible(), chat.casefold(), []
         if re.fullmatch(r"id:\d+", chat):
             hits = [c for c in chats if c.pk == int(chat[3:])]
-        elif re.fullmatch(r"\+?[\d\s()\-]{7,}", chat):
-            phone = self.normalize_phone(chat)
-            hits = [c for c in chats if c.phone == phone]
         else:
-            want = chat.casefold()
-            hits = [c for c in chats if c.title.casefold() == want] or [c for c in chats if want and want in c.title.casefold()]
+            if re.fullmatch(r"\+?[\d\s()\-]{7,}", chat) and (phone := self._phone(chat)):
+                hits = [c for c in chats if c.phone == phone]
+            hits = hits or [c for c in chats if c.title.casefold() == want] or [c for c in chats if want and want in c.title.casefold()]
         if not hits:
             raise ToolError(f"no chat matches '{chat}'. Use wa_chats to find it.")
         if len(hits) > 1:
-            names = "; ".join(f"id:{c.pk} {c.title} ({c.kind})" for c in hits[:8])
+            names = "; ".join(f"id:{c.pk} {c.title} ({c.kind}{', ' + c.phone if c.phone else ''})" for c in hits[:8])
             raise ToolError(f"{len(hits)} chats match '{chat}': {names}. Use the id.")
         self.acl.require(ref(hits[0]), perm)
         return hits[0]
@@ -83,21 +80,19 @@ class Service:
         return when if when.tzinfo else when.replace(tzinfo=self.tz)
 
     def _limit(self, n: int | None) -> int:
-        return max(1, min(n or self.cfg.limits.default_messages, self.cfg.limits.max_messages))
+        return between(n, self.cfg.limits.default_messages, self.cfg.limits.max_messages)
 
-    def _file(self, path: str | None) -> Path | None:
+    def _upload(self, path: str | None) -> Path | None:
         if not path:
             return None
-        dirs = [d.resolve() for d in self.cfg.media.upload_dirs]
-        given = Path(path).expanduser()
-        options = [given] if given.is_absolute() else [d / given for d in dirs]
-        for option in options:
-            real = option.resolve()
-            if real.is_file() and any(real.is_relative_to(d) for d in dirs):
-                return real
-        raise ToolError(f"'{path}' is not a file inside media.upload_dirs ({', '.join(map(str, dirs)) or 'none set'})")
+        real = self.cfg.media.upload(path)
+        if real is None:
+            dirs = ", ".join(map(str, self.cfg.media.upload_dirs)) or "none set"
+            raise ToolError(f"'{path}' is not a file inside media.upload_dirs ({dirs})")
+        return real
 
-    def _line(self, m: Message, title: str, *, with_chat: bool = False) -> str:
+    def _line(self, m: Message, title: str, when: str, *, chars: int | None = None, query: str | None = None, with_chat: bool = False) -> str:
+        """One message on one line: #id time [chat] sender ↩#reply: [media] text"""
         who = "me" if m.from_me else (m.sender or title)
         where = f"[{title}] " if with_chat else ""
         reply = f" ↩#{m.reply_to}" if m.reply_to else ""
@@ -110,7 +105,8 @@ class Service:
                 bits.append(clip(m.media_title, 80))
             tag = f"[{' '.join(bits)}] "
         body = m.text or (m.media_title if m.kind != "document" else "")
-        return f"#{m.pk} {local_time(m.when, self.tz)} {where}{who}{reply}: {tag}{clip(body, self.cfg.limits.max_chars_per_message)}".rstrip()
+        body = excerpt(body, query, SEARCH_EXCERPT) if query else clip(body, chars or self.cfg.limits.max_chars_per_message)
+        return f"#{m.pk} {when} {where}{who}{reply}: {tag}{body}".rstrip()
 
     def _check_text(self, text: str | None) -> str:
         if not text or not text.strip():
@@ -119,82 +115,140 @@ class Service:
             raise ToolError(f"text is longer than {MAX_TEXT} characters")
         return text
 
-    # --- tools
+    def _draftable(self, chat: str, perm: str) -> Chat:
+        c = self.resolve(chat, perm)
+        if c.kind == "channel":
+            raise ToolError("channels can't take drafts")
+        return c
+
+    # --- status
 
     def wa_status(self) -> str:
-        program = Path(sys.executable).resolve()
         try:
             missing = self.store.missing()
             if missing:
-                return f"WhatsApp's database layout changed; missing: {', '.join(missing)}. wa-mcp needs an update."
-            s = self.store.stats()
+                return f"Not working: WhatsApp's database layout changed; missing: {', '.join(missing)}. wa-mcp needs an update."
+            s, chats = self.store.stats(), self.store.chats()
         except StoreError as exc:
-            return f"Not working: {exc}\nServer program (add this to Full Disk Access if adding Claude is not enough): {program}"
-        return (f"OK. {s['chats']} chats and {s['messages']} messages on this Mac, "
-                f"from {local_time(s['oldest'], self.tz)} to {local_time(s['newest'], self.tz)}. "
-                "Older messages may exist only on the phone. New ones arrive only while the WhatsApp app is running.")
+            return f"Not working: {exc}\nServer program (add this to Full Disk Access if adding Claude is not enough): {Path(sys.executable).resolve()}"
+        visible = sum(bool(self.acl.perms(ref(c))) for c in chats)
+        lines = [f"OK. {visible} chats available. Messages on this Mac run from {local_time(s['oldest'], self.tz)} to {local_time(s['newest'], self.tz)}. "
+                 "Older ones may exist only on the phone. New ones arrive only while the WhatsApp app is running."]
+        unused = len(self.acl.unused(map(ref, chats)))
+        if unused:
+            lines.append(f"Warning: {unused} chat rule(s) in config.yaml match no chat, so they may not hide what was intended. Run `wa-mcp doctor` to see them.")
+        if problem := self.store.people().problem:
+            lines.append(f"Warning: contacts are unavailable: {problem}")
+        if problem := self.queue.job_problem():
+            lines.append(f"Warning: scheduled drafts won't be offered: {problem}")
+        return "\n".join(lines)
+
+    # --- reading
 
     def wa_chats(self, query=None, kind=None, unread_only=False, archived=False, limit=50) -> str:
+        want = " ".join((query or "").split()).casefold()
+        phone = self._phone(query) if query and re.fullmatch(r"\+?[\d\s()\-]{7,}", query.strip()) else None
+        found = [c for c in self._visible()
+                 if c.archived == archived and (not kind or c.kind == kind) and (not unread_only or c.unread)
+                 and (not want or want in c.title.casefold() or want in (c.phone or "") or (phone and c.phone == phone))]
+        limit = between(limit, 50, 200)
         out = Budget(self.cfg.limits.response_char_budget)
-        shown = 0
-        for c in self._visible():
-            if c.archived != archived or (kind and c.kind != kind) or (unread_only and not c.unread):
-                continue
-            if query and query.casefold() not in c.title.casefold() and query not in (c.phone or ""):
-                continue
-            if shown >= max(1, min(limit, 200)):
-                break
+        for c in found[:limit]:
             unread = " marked-unread" if c.unread < 0 else f" unread:{c.unread}" if c.unread else ""
-            phone = f" {c.phone}" if c.phone and c.phone != c.title else ""
-            if not out.add(f"id:{c.pk} {c.kind} {c.title}{phone} last:{local_time(c.last, self.tz)}{unread} [{','.join(sorted(self.acl.perms(ref(c))))}]"):
+            number = f" {c.phone}" if c.phone and c.phone != c.title else ""
+            perms = self.acl.perms(ref(c))
+            special = f" [only {','.join(sorted(perms))}]" if perms != self.acl.default else ""
+            if not out.add(f"id:{c.pk} {c.kind} {c.title}{number} last:{local_time(c.last, self.tz)}{unread}{special}"):
                 break
-            shown += 1
-        return out.text("Narrow with query.") or "No matching chats."
+        if len(out.lines) < len(found):
+            out.lines.append(f"…{len(found) - len(out.lines)} more. Narrow with query.")
+        return out.text() or "No matching chats."
 
     def wa_unread(self, include_archived=False, limit=30) -> str:
-        out = Budget(self.cfg.limits.response_char_budget)
-        shown = 0
-        for c in self._readable():
-            if not c.unread or (c.archived and not include_archived):
-                continue
-            if shown >= max(1, min(limit, 100)):
+        found = [c for c in self._readable() if c.unread and (include_archived or not c.archived)]
+        shown = found[:between(limit, 30, 100)]
+        last = self.store.last_messages([c.pk for c in shown])
+        out, count = Budget(self.cfg.limits.response_char_budget), 0
+        for c in shown:
+            many = "marked unread" if c.unread < 0 else f"{c.unread} unread"
+            m = last.get(c.pk)
+            line = f"\n  {self._line(m, c.title, local_time(m.when, self.tz), chars=200)}" if m else ""
+            if not out.add(f"id:{c.pk} {c.title} ({c.kind}, {many}){line}"):
                 break
-            last = self.store.messages([c.pk], limit=1)
-            count = "marked unread" if c.unread < 0 else f"{c.unread} unread"
-            if not out.add(f"id:{c.pk} {c.title} ({c.kind}, {count})" + (f"\n  {self._line(last[0], c.title)}" if last else "")):
-                break
-            shown += 1
-        return out.text("Lower the limit.") or "Nothing unread."
+            count += 1
+        if count < len(found):
+            out.lines.append(f"…{len(found) - count} more unread chats.")
+        self.audit.log("wa_unread", count=count)
+        return out.text() or "Nothing unread."
 
-    def wa_messages(self, chat, limit=None, since=None, until=None, before_id=None) -> str:
-        c = self.resolve(chat, C.READ)
-        msgs = self.store.messages([c.pk], limit=self._limit(limit), since=self.parse_time(since),
-                                   until=self.parse_time(until, end_of_day=True), before_id=before_id)
+    def wa_messages(self, chat, limit=None, since=None, until=None, before_id=None, around_id=None) -> str:
+        c, n = self.resolve(chat, C.READ), self._limit(limit)
+        if around_id is not None:
+            if since or until or before_id is not None:
+                raise ToolError("use around_id on its own, not with since, until or before_id")
+            target = self.store.messages([c.pk], limit=1, only_id=around_id)
+            if not target:
+                raise ToolError(f"message {around_id} is not in '{c.title}'")
+            older = self.store.messages([c.pk], limit=n // 2 + 1, before_id=around_id)
+            newer = self.store.messages([c.pk], limit=n // 2 + 1, after_id=around_id)
+            more_older, more_newer = len(older) > n // 2, len(newer) > n // 2
+            older, newer = older[-(n // 2):] if n > 1 else [], newer[:n // 2]
+            msgs, focus = older + target + newer, len(older)
+        else:
+            msgs = self.store.messages([c.pk], limit=n + 1, before_id=before_id, since=self.parse_time(since),
+                                       until=self.parse_time(until, end_of_day=True))
+            more_older, more_newer = len(msgs) > n, False
+            msgs = msgs[-n:]
+            focus = len(msgs) - 1
         self.audit.log("wa_messages", chat_id=c.jid, count=len(msgs))
         if not msgs:
             return "No messages on this Mac for that range."
-        # Fill the budget from the newest message back, so truncation drops the oldest.
-        out = Budget(self.cfg.limits.response_char_budget)
-        for m in reversed(msgs):
-            if not out.add(self._line(m, c.title)):
+
+        # Fill the budget from the focus outwards, so a cut never leaves a gap and never drops the focus.
+        budget, kept, days = self.cfg.limits.response_char_budget, {}, set()
+        for i in sorted(range(len(msgs)), key=lambda i: (abs(i - focus), i)):
+            m = msgs[i]
+            local = m.when.astimezone(self.tz) if m.when else None
+            day = f"{local:%a %d/%m/%Y}" if local else "Unknown date"
+            chars = budget if around_id is not None and i == focus else min(self.cfg.limits.max_chars_per_message, budget)
+            line = self._line(m, c.title, f"{local:%H:%M}" if local else "?", chars=chars)
+            cost = len(line) + 1 + (0 if day in days else len(day) + 1)
+            if kept and cost > budget:
                 break
-        out.lines.reverse()
-        first = msgs[len(msgs) - len(out.lines)].pk if out.lines else msgs[-1].pk
-        return f"{c.title} ({c.kind})\n" + "\n".join(out.lines) + f"\nOlder: before_id={first}"
+            budget -= cost
+            days.add(day)
+            kept[i] = (day, line)
+        first, last = min(kept), max(kept)
+        lines, current = [f"{c.title} ({c.kind})"], None
+        for i in sorted(kept):
+            day, line = kept[i]
+            if day != current:
+                lines.append(current := day)
+            lines.append(line)
+        if more_older or first > 0:
+            lines.append(f"Older: before_id={msgs[first].pk}")
+        if more_newer or last < len(msgs) - 1:
+            lines.append(f"Newer: around_id={msgs[last].pk}")
+        return "\n".join(lines)
 
     def wa_search(self, query, chat=None, since=None, until=None, from_me=None, limit=None) -> str:
         if not query or not query.strip():
             raise ToolError("query is required")
+        query, n = query.strip(), self._limit(limit)
         chats = [self.resolve(chat, C.READ)] if chat else self._readable()
         titles = {c.pk: c.title for c in chats}
-        msgs = self.store.messages(list(titles), limit=self._limit(limit), since=self.parse_time(since),
-                                   until=self.parse_time(until, end_of_day=True), query=query.strip(), from_me=from_me)
+        msgs = self.store.messages(list(titles), limit=n + 1, since=self.parse_time(since),
+                                   until=self.parse_time(until, end_of_day=True), query=query, from_me=from_me)
+        more, msgs = len(msgs) > n, msgs[-n:]
         self.audit.log("wa_search", chat_id=chats[0].jid if chat else None, count=len(msgs))
         out = Budget(self.cfg.limits.response_char_budget)
         for m in reversed(msgs):  # newest first
-            if not out.add(self._line(m, titles[m.chat_pk], with_chat=not chat)):
+            if not out.add(self._line(m, titles[m.chat_pk], local_time(m.when, self.tz), query=query, with_chat=not chat)):
+                more = True
                 break
-        return out.text("Narrow by chat or dates.") or "No matches on this Mac."
+        if more:
+            out.lines.append("…more matches. Narrow by chat or dates.")
+        return out.text() or "No matches on this Mac."
 
     def wa_chat_info(self, chat) -> str:
         c = self.resolve(chat, C.READ)
@@ -203,116 +257,143 @@ class Service:
             lines.append(f"phone: {c.phone}")
         lines.append(f"your permissions: {', '.join(sorted(self.acl.perms(ref(c))))}")
         if c.kind == "group":
-            members = self.store.members(c.pk)
+            members = sorted(self.store.members(c.pk), key=lambda m: (not m["admin"], m["name"].casefold()))
             names = ", ".join(m["name"] + (" (admin)" if m["admin"] else "") for m in members)
             lines.append(f"{len(members)} members: {clip(names, 4000)}")
         return "\n".join(lines)
 
+    # --- drafts
+
     def wa_draft(self, chat, text, file=None) -> str:
-        text, path = self._check_text(text), self._file(file)
-        c = self.resolve(chat, C.DRAFT)
-        if c.kind == "channel":
-            raise ToolError("channels can't take drafts")
-        done = compose(self.mac, ref(c), text, path)
+        text, path = self._check_text(text), self._upload(file)
+        c = self._draftable(chat, C.DRAFT)
+        compose(self.mac, ref(c), text, path)
         self.audit.log("wa_draft", chat_id=c.jid, prefilled=bool(c.phone), file=bool(path))
-        return done
+        return f"Opened WhatsApp. Nothing was sent. {next_step(ref(c), path)}"
 
     def wa_scheduled(self, action, chat=None, text=None, at=None, file=None, id=None) -> str:
+        shown = [i for i in self.queue.items() if self.acl.perms(item_chat(i))]
         if action == "list":
             out = Budget(self.cfg.limits.response_char_budget)
-            for i in self.queue.items():
-                if self.acl.perms(ChatRef(i["jid"], i["title"], i["phone"])):
-                    when = dt.datetime.fromisoformat(i["at"]).astimezone(self.tz)
-                    out.add(f"{i['id']}. {when:%a %d/%m %H:%M} {i['title']}: {clip(i['text'], 200)}" + (f" [file {Path(i['file']).name}]" if i["file"] else ""))
-            return out.text() or "No scheduled drafts."
+            for i in shown:
+                when = dt.datetime.fromisoformat(i["at"]).astimezone(self.tz)
+                state = " (already opened, kept for 24 h)" if i.get("opened") else ""
+                attached = f" [file {Path(i['file']).name}]" if i["file"] else ""
+                if not out.add(f"{i['id']}. {when:%a %d/%m %H:%M} {i['title']}{state}: {clip(i['text'], 200)}{attached}"):
+                    break
+            return out.text("Cancel some first.") or "No scheduled drafts."
         if action == "cancel":
-            if id is None or not self.queue.remove(id):
+            if id not in [i["id"] for i in shown] or not self.queue.remove(id):
                 raise ToolError("no scheduled draft with that id (see action=list)")
             self.audit.log("wa_scheduled", action="cancel")
             return f"Scheduled draft {id} cancelled."
-        text, path, when = self._check_text(text), self._file(file), self.parse_time(at)
-        if not chat or not when or len(at) == 10:
+        text, path = self._check_text(text), self._upload(file)
+        if not chat or not at or len(at) == 10:
             raise ToolError("schedule needs chat, text and at (YYYY-MM-DDTHH:MM)")
-        c = self.resolve(chat, C.SCHEDULE)
-        if c.kind == "channel":
-            raise ToolError("channels can't take drafts")
-        now, rules = dt.datetime.now(dt.timezone.utc), self.cfg.schedule
+        when, c = self.parse_time(at), self._draftable(chat, C.SCHEDULE)
+        now, rules = utcnow(), self.cfg.schedule
         if when < now + dt.timedelta(minutes=rules.min_lead_minutes):
             raise ToolError(f"time must be at least {rules.min_lead_minutes} minutes ahead")
         if when > now + dt.timedelta(days=rules.max_days_ahead):
             raise ToolError(f"time must be within {rules.max_days_ahead} days")
-        reason = self.holy(when)
-        if reason:
+        if reason := self.holy(when):
             raise ToolError(reason)
         item_id = self.queue.add(ref(c), text, when, path)
         self.audit.log("wa_scheduled", chat_id=c.jid, action="schedule")
+        problem = self.queue.job_problem()
         return (f"Scheduled draft {item_id} for '{c.title}' at {when.astimezone(self.tz):%a %d/%m %H:%M}. "
-                "It will NOT send by itself: this Mac shows a reminder that opens the draft, and you press send. The Mac must be awake.")
+                "It will NOT send by itself: this Mac asks, opens the draft, and you press send. The Mac must be awake."
+                + (f"\nWarning: it won't be offered yet, because {problem}." if problem else ""))
+
+    # --- media
+
+    def _message(self, c: Chat, message_id) -> tuple[Message, Path]:
+        if message_id is None:
+            raise ToolError("message_id is required")
+        msgs = self.store.messages([c.pk], limit=1, only_id=message_id)
+        if not msgs:
+            raise ToolError(f"message {message_id} is not in '{c.title}'")
+        path = self.store.media_file(msgs[0])
+        if path.stat().st_size > self.cfg.media.max_file_mb * 1024 * 1024:
+            raise ToolError(f"file is larger than {self.cfg.media.max_file_mb} MB (media.max_file_mb)")
+        return msgs[0], path
 
     def wa_media(self, action, chat, message_id=None, kind=None, limit=20):
         c = self.resolve(chat, C.READ)
         if action == "list":
             if kind and kind not in MEDIA_TYPES:
                 raise ToolError(f"kind must be one of {sorted(MEDIA_TYPES)}")
-            kinds = [kind] if kind else list(MEDIA_TYPES)
-            n = self._limit(limit)
-            found = [m for k in kinds for m in self.store.messages([c.pk], limit=n, kind=k)]
-            found.sort(key=lambda m: m.pk, reverse=True)
-            return "\n".join(self._line(m, c.title) + ("" if m.media_path else " (not on this Mac)") for m in found[:n]) or "No media."
-        path = self._message_file(c, message_id)
+            msgs = self.store.messages([c.pk], limit=self._limit(limit), kinds=[kind] if kind else list(MEDIA_TYPES))
+            self.audit.log("wa_media", chat_id=c.jid, action=action, count=len(msgs))
+            return "\n".join(self._line(m, c.title, local_time(m.when, self.tz), chars=200) + ("" if m.media_path else " (not on this Mac)")
+                             for m in reversed(msgs)) or "No media."
+        _, path = self._message(c, message_id)
         self.audit.log("wa_media", chat_id=c.jid, action=action)
-        if action == "path":
-            return str(path)
-        from PIL import Image, UnidentifiedImageError
+        return str(path) if action == "path" else self._jpeg(path)
+
+    def _jpeg(self, path: Path) -> bytes:
+        from PIL import Image, ImageOps
+
+        size = (self.cfg.media.image_max_px,) * 2
         try:
             with Image.open(path) as img:
-                img.thumbnail((self.cfg.media.image_max_px,) * 2)
+                img.draft("RGB", size)  # lets JPEG decode at a lower resolution, which is much faster
+                img = ImageOps.exif_transpose(img)
+                img.thumbnail(size)
                 buf = io.BytesIO()
                 img.convert("RGB").save(buf, "JPEG", quality=80)
                 return buf.getvalue()
-        except (UnidentifiedImageError, OSError):
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
             raise ToolError("not a viewable image; use action=path to get the file") from None
-
-    def _message_file(self, c: Chat, message_id) -> Path:
-        if message_id is None:
-            raise ToolError("message_id is required")
-        msgs = self.store.messages([c.pk], limit=1, only_id=int(message_id))
-        if not msgs:
-            raise ToolError(f"message {message_id} is not in '{c.title}'")
-        path = self.store.media_file(msgs[0])
-        if path.stat().st_size > self.cfg.media.max_file_mb * 1024 * 1024:
-            raise ToolError(f"file is larger than {self.cfg.media.max_file_mb} MB (media.max_file_mb)")
-        return path
 
     def wa_transcribe(self, chat, message_id, language=None) -> str:
         self.acl.require_cap(C.TRANSCRIBE)
         c = self.resolve(chat, C.READ)
-        text, lang = self.transcriber(self._message_file(c, message_id), self.cfg.media.whisper_model, language)
+        m, path = self._message(c, message_id)
+        if m.kind not in ("voice", "video", "document"):
+            raise ToolError(f"message {message_id} is a {m.kind}, not a recording")
+        if m.duration > self.cfg.media.max_transcribe_minutes * 60:
+            raise ToolError(f"recording is longer than {self.cfg.media.max_transcribe_minutes} minutes (media.max_transcribe_minutes)")
+        text, lang = self.transcriber(path, self.cfg.media.whisper_model, language)
         self.audit.log("wa_transcribe", chat_id=c.jid)
         return f"[{lang}] {text}" if text else "No speech found."
 
-    def _contact_hidden(self, c: dict) -> bool:
-        phone = c["phone"]
-        jid = c["jid"] or c["lid"] or (f"{phone[1:]}@s.whatsapp.net" if phone else "@lid")
-        return not self.acl.perms(ChatRef(jid, c["name"], phone))
+    # --- contacts
+
+    def _contacts(self) -> list[Contact]:
+        people = self.store.people()
+        if people.problem:
+            raise StoreError(people.problem)
+        return people.contacts
+
+    def _contact_hidden(self, c: Contact) -> bool:
+        phone = c.phone or self.store.people().phone_by_lid.get(c.lid)
+        jid = c.jid or c.lid or (f"{phone[1:]}@s.whatsapp.net" if phone else "@lid")
+        return not self.acl.perms(ChatRef(jid, c.name, phone, c.lid))
 
     def wa_contacts(self, action, query=None, phone=None, first_name=None, last_name="") -> str:
         if action == "search":
-            want = (query or "").casefold().strip()
+            want = " ".join((query or "").split()).casefold()
             if not want:
                 raise ToolError("query is required")
-            hits = [c for c in self.store.contacts() if want in c["name"].casefold() or want in (c["phone"] or "")]
+            digits = re.sub(r"\D", "", want)
+            hits = [c for c in self._contacts() if want in c.name.casefold()
+                    or (len(digits) >= 4 and (digits.lstrip("0") in (c.phone or "") or digits in re.sub(r"\D", "", c.raw_phone)))]
             hits = [c for c in hits if not self._contact_hidden(c)]
-            return "\n".join(f"{c['name']} {c['phone'] or '(no phone)'}" for c in hits[:50]) or "No matching contacts."
+            more = [f"…{len(hits) - 50} more. Narrow the query."] if len(hits) > 50 else []
+            return "\n".join([f"{c.name} {c.phone or c.raw_phone or '(no phone)'}" for c in hits[:50]] + more) or "No matching contacts."
         self.acl.require_cap(C.CONTACTS_ADD)
+        first_name, last_name = " ".join((first_name or "").split()), " ".join((last_name or "").split())
         if not phone or not first_name:
             raise ToolError("add needs phone and first_name")
         if first_name.startswith("-") or last_name.startswith("-"):  # osascript would read it as an option
             raise ToolError("names can't start with '-'")
-        number = self.normalize_phone(phone)
-        existing = next((c for c in self.store.contacts() if c["phone"] == number), None)
+        number = self._phone(phone)
+        if not number:
+            raise ToolError(f"not a phone number: {phone}")
+        existing = next((c for c in self._contacts() if c.phone == number), None)
         if existing:
-            raise ToolError(f"{number} is already saved" + ("" if self._contact_hidden(existing) else f" as {existing['name']}"))
+            raise ToolError(f"{number} is already saved" + ("" if self._contact_hidden(existing) else f" as {existing.name}"))
         self.mac.add_contact(first_name, last_name, number)
         self.audit.log("wa_contacts", action="add")
         return f"Added {' '.join(filter(None, [first_name, last_name]))} {number} to Mac Contacts. WhatsApp shows the name once your phone syncs contacts."

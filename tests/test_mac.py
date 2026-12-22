@@ -53,7 +53,7 @@ def test_scripts_compile(script, tmp_path):
 
 
 async def test_tool_surface():
-    mcp = build({"service": None})
+    mcp = build(lambda: None)
     names = sorted(t.name for t in await mcp.list_tools())
     assert names == sorted(["wa_status", "wa_chats", "wa_unread", "wa_messages", "wa_search", "wa_chat_info",
                             "wa_draft", "wa_scheduled", "wa_media", "wa_transcribe", "wa_contacts"])
@@ -61,7 +61,8 @@ async def test_tool_surface():
 
 
 async def test_errors_and_results_go_through_mcp(make):
-    mcp = build({"service": make()})
+    service = make()
+    mcp = build(lambda: service)
     assert "Dana Levi" in str(await mcp.call_tool("wa_chats", {}))
     with pytest.raises(Exception, match="no chat matches"):
         await mcp.call_tool("wa_messages", {"chat": "nobody"})

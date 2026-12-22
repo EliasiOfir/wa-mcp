@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import Iterable
 
-from .config import AclConfig
+from .config import AclConfig, ConfigError
+from .ids import jid_kind, one_line, phone_from_jid
 
 
 class AclError(PermissionError):
@@ -17,44 +19,60 @@ class ChatRef:
     jid: str
     title: str
     phone: str | None = None  # "+972..." when known; always None for groups
+    lid: str | None = None  # WhatsApp's private id for a person, when known
 
     @property
     def is_person(self) -> bool:
-        return self.jid.endswith(("@s.whatsapp.net", "@lid"))
+        return jid_kind(self.jid) == "person"
 
 
-def _digits(value: str) -> str:
-    return re.sub(r"\D", "", value)
+def parse_rule(rule: str) -> tuple[str, str]:
+    """Return (kind, value) with kind one of phone, lid, jid, title."""
+    text = rule.strip()
+    if text.startswith("+"):
+        phone = "+" + re.sub(r"\D", "", text)
+        if phone_from_jid(phone[1:]) == phone:
+            return "phone", phone
+    elif text.startswith("jid:"):
+        jid = text[4:].strip().casefold()
+        # WhatsApp is moving people from phone ids to private ids. Treating a phone id
+        # as the phone number keeps the rule working after that move.
+        phone = phone_from_jid(jid) if jid.endswith("@s.whatsapp.net") else None
+        if phone:
+            return "phone", phone
+        if "@" in jid:
+            return ("lid" if jid.endswith("@lid") else "jid"), jid
+    elif text.startswith("title:") and one_line(text[6:]):
+        return "title", one_line(text[6:]).casefold()
+    raise ConfigError(f'bad acl match {rule!r}: use "+<phone>" (in quotes), "jid:<jid>" or "title:<exact title>"')
 
 
-def _matches(rule: str, chat: ChatRef) -> bool:
-    rule = rule.strip()
-    if rule.startswith("+"):
-        return bool(chat.phone) and _digits(chat.phone) == _digits(rule)
-    if rule.startswith("jid:"):
-        return chat.jid.casefold() == rule[4:].strip().casefold()
-    if rule.startswith("title:"):
-        return chat.title.strip().casefold() == rule[6:].strip().casefold()
-    raise ValueError(f"bad acl match {rule!r}: use \"+<phone>\", jid:<jid> or title:<exact title>")
+def _matches(kind: str, value: str, chat: ChatRef) -> bool:
+    if kind == "phone":
+        return chat.phone == value
+    if kind == "lid":
+        return value in (chat.jid.casefold(), (chat.lid or "").casefold())
+    if kind == "jid":
+        return chat.jid.casefold() == value
+    return one_line(chat.title).casefold() == value
 
 
 class Acl:
     def __init__(self, cfg: AclConfig):
-        self.cfg = cfg
-        for r in cfg.chats:
-            _matches(r.match, ChatRef("", ""))  # validate syntax early
+        self.default = frozenset(cfg.default)
+        self.capabilities = frozenset(cfg.capabilities)
+        self.rules = [(r.match, *parse_rule(r.match), frozenset(r.permissions)) for r in cfg.chats]
 
-    def perms(self, chat: ChatRef) -> set[str]:
+    def perms(self, chat: ChatRef) -> frozenset[str]:
         ceiling = None
-        for rule in self.cfg.chats:
-            if _matches(rule.match, chat):
-                got = set(rule.permissions)
-                return got if ceiling is None else got & ceiling
-            # WhatsApp may identify a person by a private id with no phone number. A phone rule
-            # might be about them, so such a chat never gets more than that rule allows.
-            if rule.match.strip().startswith("+") and chat.is_person and not chat.phone:
-                ceiling = (set(self.cfg.default) if ceiling is None else ceiling) & rule.permissions
-        return set(self.cfg.default) if ceiling is None else ceiling
+        for _, kind, value, permissions in self.rules:
+            if _matches(kind, value, chat):
+                return permissions if ceiling is None else permissions & ceiling
+            # A person known only by a private id might be the one this phone rule is about,
+            # so such a chat never gets more than the rule allows.
+            if kind == "phone" and chat.is_person and not chat.phone:
+                ceiling = (self.default if ceiling is None else ceiling) & permissions
+        return self.default if ceiling is None else ceiling
 
     def can(self, chat: ChatRef, perm: str) -> bool:
         return perm in self.perms(chat)
@@ -64,5 +82,10 @@ class Acl:
             raise AclError(f"'{chat.title}' does not allow '{perm}' (edit acl in config.yaml)")
 
     def require_cap(self, cap: str) -> None:
-        if cap not in self.cfg.capabilities:
+        if cap not in self.capabilities:
             raise AclError(f"capability '{cap}' is off (acl.capabilities in config.yaml)")
+
+    def unused(self, chats: Iterable[ChatRef]) -> list[str]:
+        """Rules that match no chat: usually a typo, which matters when the rule was meant to hide one."""
+        chats = list(chats)
+        return [raw for raw, kind, value, _ in self.rules if not any(_matches(kind, value, c) for c in chats)]

@@ -9,7 +9,7 @@ ask() { read -r -p "$1 [y/N] " a; [[ "$a" =~ ^[Yy]$ ]]; }
 
 python3 "$REPO/scripts/claude_config.py" remove || true
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
-rm -f "$HOME/Library/LaunchAgents/$LABEL.plist"
+rm -f "$HOME/Library/LaunchAgents/$LABEL.plist" "$HOME/Library/Logs/wa-mcp-due.log"
 
 if ask "Delete local data ($APP: scheduled drafts, audit log)?"; then
   rm -rf "$APP"
@@ -18,4 +18,5 @@ if ask "Delete config (~/.config/wa-mcp)?"; then
   rm -rf "$HOME/.config/wa-mcp"
 fi
 rm -rf "$REPO/.venv"
+echo "The speech model, if downloaded, stays in ~/.cache/huggingface/hub."
 echo "Done. Also turn off Full Disk Access for Claude if nothing else needs it."

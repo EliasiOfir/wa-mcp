@@ -17,6 +17,7 @@ WHATSAPP_BUNDLE = "net.whatsapp.WhatsApp"
 MAX_TEXT = 4000  # keeps the link to a length macOS passes on reliably
 
 ASK_SCRIPT = """on run argv
+  beep
   try
     set r to display dialog (item 1 of argv) with title "WhatsApp draft is due" buttons {"Skip", "Snooze", "Open draft"} default button "Snooze" giving up after 600
     if gave up of r then return "Snooze"
@@ -46,7 +47,7 @@ class Mac:
 
     def _exec(self, args: list[str], *, stdin: str | None = None, timeout: int = 30) -> str:
         try:
-            done = self._run(args, input=stdin, capture_output=True, text=True, timeout=timeout)
+            done = self._run(args, input=stdin, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout)
         except FileNotFoundError:
             raise MacError(f"{args[0]} not found: wa-mcp needs macOS") from None
         except subprocess.TimeoutExpired:
