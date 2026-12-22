@@ -22,6 +22,7 @@ from .util import clip
 SNOOZE = dt.timedelta(minutes=10)
 KEEP_OPENED = dt.timedelta(hours=24)  # so the text can be recovered if the draft was lost
 STALE = dt.timedelta(minutes=15)  # longer than one unanswered dialog
+GAP = dt.timedelta(minutes=3)  # time to send one draft before the next one replaces the clipboard or message box
 
 
 def utcnow() -> dt.datetime:
@@ -74,7 +75,7 @@ class Queue:
             data["next"] += 1
             data["items"].append({
                 "id": item_id, "jid": chat.jid, "title": chat.title, "phone": chat.phone, "lid": chat.lid,
-                "text": text, "file": str(file) if file else None, "at": _iso(at), "opened": None})
+                "text": text, "file": str(file) if file else None, "at": _iso(at), "opened": None, "error": None})
             return item_id
 
     def remove(self, item_id: int) -> bool:
@@ -83,11 +84,11 @@ class Queue:
             data["items"] = [i for i in data["items"] if i["id"] != item_id]
             return len(data["items"]) < before
 
-    def update(self, item_id: int, **changes: dt.datetime) -> None:
+    def update(self, item_id: int, **changes: dt.datetime | str | None) -> None:
         with self._edit() as data:
             for i in data["items"]:
                 if i["id"] == item_id:
-                    i.update({k: _iso(v) for k, v in changes.items()})
+                    i.update({k: _iso(v) if isinstance(v, dt.datetime) else v for k, v in changes.items()})
 
     # --- health of the background job
 
@@ -104,7 +105,8 @@ class Queue:
             return f"the reminder job failed: {status['error']}"
         if (now or utcnow()) - dt.datetime.fromisoformat(status["ran"]) > STALE:
             return "the reminder job has stopped; run scripts/install.sh again"
-        return None
+        failed = next((i for i in self.items() if i.get("error")), None)
+        return f"draft {failed['id']} could not be offered and will be tried again: {failed['error']}" if failed else None
 
 
 def item_chat(item: dict) -> ChatRef:
@@ -131,21 +133,25 @@ def compose(mac: Mac, chat: ChatRef, text: str, file: Path | None) -> None:
         mac.open_whatsapp()
 
 
-def run_due(cfg: C.Config, queue: Queue, acl: Acl, holy, mac: Mac, audit, now: Callable[[], dt.datetime] = utcnow) -> str | None:
-    """Offer every due draft. One failure never blocks the others. Returns the last error, if any."""
-    problem = None
-    for item in queue.items():
+def run_due(cfg: C.Config, queue: Queue, acl: Acl, holy, mac: Mac, audit, now: Callable[[], dt.datetime] = utcnow) -> None:
+    """Offer the due drafts, stopping after one is opened. A failure is stored on its draft and never blocks the others."""
+    items, moment = queue.items(), now()
+    opened = {i["id"]: dt.datetime.fromisoformat(i["opened"]) for i in items if i.get("opened")}
+    for item_id, when in opened.items():
+        if moment - when > KEEP_OPENED:
+            queue.remove(item_id)
+    if any(moment - when < GAP for when in opened.values()):
+        return
+    for item in items:
         moment, chat = now(), item_chat(item)
-        if item.get("opened"):
-            if moment - dt.datetime.fromisoformat(item["opened"]) > KEEP_OPENED:
-                queue.remove(item["id"])
-            continue
         at = dt.datetime.fromisoformat(item["at"])
-        if at > moment or holy(moment):  # not due, or the Mac woke up on Shabbat or Yom Tov: wait until it is over
+        if item["id"] in opened or at > moment:
             continue
+        if holy(moment):  # the Mac woke up on Shabbat or Yom Tov: wait until it is over
+            return
         if not acl.can(chat, C.SCHEDULE):
             queue.remove(item["id"])
-            audit.log("due", chat_id=chat.jid, ok=False, outcome="permission_removed")
+            audit.log("due", chats=[chat.jid], ok=False, outcome="permission_removed")
             continue
         file = cfg.media.upload(item["file"]) if item["file"] else None
         lost = f"\n\nThe file {Path(item['file']).name} is no longer in the upload folder." if item["file"] and not file else ""
@@ -156,15 +162,16 @@ def run_due(cfg: C.Config, queue: Queue, acl: Acl, holy, mac: Mac, audit, now: C
                 continue
             if answer == "Open draft" and not holy(now()):
                 compose(mac, chat, item["text"], file)
-                queue.update(item["id"], opened=now())
+                queue.update(item["id"], opened=now(), error=None)
             elif answer == "Skip":
                 queue.remove(item["id"])
             else:
                 answer = "Snooze"
-                queue.update(item["id"], at=now() + SNOOZE)
-            audit.log("due", chat_id=chat.jid, outcome=answer)
+                queue.update(item["id"], at=now() + SNOOZE, error=None)
         except MacError as exc:
-            problem = str(exc)
-            queue.update(item["id"], at=now() + SNOOZE)
-            audit.log("due", chat_id=chat.jid, ok=False, outcome="failed")
-    return problem
+            queue.update(item["id"], at=now() + SNOOZE, error=str(exc))
+            audit.log("due", chats=[chat.jid], ok=False, outcome="failed")
+            continue
+        audit.log("due", chats=[chat.jid], outcome=answer)
+        if answer == "Open draft":
+            return

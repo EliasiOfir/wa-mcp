@@ -9,17 +9,19 @@ from pathlib import Path
 
 
 class Audit:
-    """Append-only JSONL: tool, chat id, outcome. Never message text."""
+    """Append-only JSONL: tool, chat ids, outcome. Never message text."""
+
+    MAX_BYTES = 5_000_000  # then the log moves to audit.jsonl.1, replacing the previous one
 
     def __init__(self, path: Path):
         self.path = path
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
 
-    def log(self, tool: str, *, chat_id: str | None = None, ok: bool = True, **extra) -> None:
+    def log(self, tool: str, *, ok: bool = True, **extra) -> None:
         rec = {"ts": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "tool": tool, "ok": ok}
-        if chat_id is not None:
-            rec["chat_id"] = chat_id
-        rec.update({k: v for k, v in extra.items() if v is not None})
+        rec.update({k: v for k, v in extra.items() if v not in (None, [])})
+        if self.path.exists() and self.path.stat().st_size > self.MAX_BYTES:
+            os.replace(self.path, f"{self.path}.1")
         fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         with os.fdopen(fd, "a") as fh:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")

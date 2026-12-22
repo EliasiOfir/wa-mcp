@@ -77,6 +77,8 @@ def test_around_shows_context_and_the_full_message(make, root):
     assert "#12" in s.wa_messages("Dana Levi", around_id=12, limit=1)
     with pytest.raises(ToolError, match="not in"):
         s.wa_messages("Dana Levi", around_id=20)  # another chat's message
+    with pytest.raises(ToolError, match="not in"):
+        s.wa_messages("Dana Levi", before_id=20)
 
 
 def test_search_shows_the_part_that_matches(make, root):
@@ -228,6 +230,19 @@ def test_contact_saved_with_a_local_number_is_not_added_twice(make, root):
         make().wa_contacts("add", phone="+972507777777", first_name="Gil")
 
 
+@pytest.mark.parametrize("phone,saved", [
+    ("050-123-4567", "+972501234567"), ("972501234567", "+972501234567"), ("+1 415 555 1234", "+14155551234"),
+    ("50-123-4567", None), ("415 555 1234", None)])
+def test_new_contact_needs_an_unambiguous_number(make, phone, saved):
+    s = make()
+    if saved:
+        assert saved in s.wa_contacts("add", phone=phone, first_name="A")
+    else:
+        with pytest.raises(ToolError, match="country code"):
+            s.wa_contacts("add", phone=phone, first_name="A")
+        assert s.mac.calls == []
+
+
 def test_unreadable_contacts_are_reported_not_empty(make, root):
     (root / "ContactsV2.sqlite").unlink()
     s = make()
@@ -336,12 +351,26 @@ def test_due_failure_does_not_block_other_drafts(queued):
     schedule(s, when + dt.timedelta(minutes=1))
     s.mac.answer = MacError("no user interaction allowed")
     later = when + dt.timedelta(minutes=2)
-    assert "no user interaction" in due(s, later)
+    due(s, later)
     assert len(dialogs(s)) == 2
+    s.queue.report(None, dt.datetime.now(UTC))
+    assert "no user interaction" in s.wa_status()  # still reported while the drafts wait to be retried
     s.mac.answer = "Open draft"
-    assert due(s, later) is None and len(dialogs(s)) == 2  # both snoozed
+    due(s, later)
+    assert len(dialogs(s)) == 2  # both snoozed
     due(s, later + dt.timedelta(minutes=10))
-    assert all(i["opened"] for i in s.queue.items())
+    due(s, later + dt.timedelta(minutes=13))
+    assert all(i["opened"] for i in s.queue.items()) and "no user interaction" not in s.wa_status()
+
+
+def test_due_opens_one_draft_at_a_time(queued):
+    s, when = queued
+    schedule(s, when)
+    due(s, when)
+    due(s, when + dt.timedelta(minutes=1))
+    assert len(dialogs(s)) == 1  # the second would replace the first before it was sent
+    due(s, when + dt.timedelta(minutes=3))
+    assert len(dialogs(s)) == 2
 
 
 def test_due_dialog_explains_groups_and_lost_files(make):
@@ -378,3 +407,27 @@ def test_audit_never_holds_text(make):
     log = s.cfg.audit_path.read_text()
     assert "topsecret" not in log and "lunch" not in log.lower()
     assert all(json.loads(line)["ok"] for line in log.splitlines())
+
+
+def test_audit_covers_every_call_including_refused_ones(make):
+    s = make(HIDE_MOM, default=[C.READ])
+    s.wa_chat_info("Dana Levi")
+    s.wa_contacts("search", "dana")
+    s.wa_search("deploy")
+    with pytest.raises(AclError):
+        s.wa_draft("Dana Levi", "hi")
+    with pytest.raises(ToolError):
+        s.wa_messages("Mom")
+    log = [json.loads(line) for line in s.cfg.audit_path.read_text().splitlines()]
+    dana = ["972501111111@s.whatsapp.net"]
+    assert [(e["tool"], e["ok"], e.get("chats"), e.get("error")) for e in log] == [
+        ("wa_chat_info", True, dana, None), ("wa_contacts", True, None, None), ("wa_search", True, ["123-456@g.us"], None),
+        ("wa_draft", False, dana, "AclError"), ("wa_messages", False, None, "ToolError")]
+
+
+def test_audit_log_rotates(make):
+    s = make()
+    s.audit.MAX_BYTES = 10
+    for _ in range(3):
+        s.wa_chats()
+    assert len(s.cfg.audit_path.read_text().splitlines()) == 1 and s.cfg.audit_path.with_name("audit.jsonl.1").exists()

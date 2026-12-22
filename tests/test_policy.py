@@ -26,6 +26,13 @@ def test_holy_time(when, blocked):
     assert bool(HolyTimeChecker(C.ScheduleConfig())(dt.datetime(*when, tzinfo=TZ))) == blocked
 
 
+def test_shabbat_is_blocked_where_the_sun_does_not_set():
+    check = HolyTimeChecker(C.ScheduleConfig(timezone="Atlantic/Reykjavik", latitude=66.5, longitude=-21.9))
+    tz = ZoneInfo("Atlantic/Reykjavik")
+    assert check(dt.datetime(2027, 6, 18, 20, 0, tzinfo=tz)) and check(dt.datetime(2027, 6, 19, 23, 0, tzinfo=tz))
+    assert not check(dt.datetime(2027, 6, 17, 12, 0, tzinfo=tz)) and not check(dt.datetime(2027, 6, 20, 12, 0, tzinfo=tz))
+
+
 # --- config: a typo must never silently weaken a rule
 
 @pytest.mark.parametrize("text,error", [
@@ -43,6 +50,8 @@ def test_holy_time(when, blocked):
     ("schedule:\n  block_shabbat_and_holidays: 'no'\n", "expected bool"),
     ("schedule:\n  timezone: Asia/Nowhere\n", "unknown time zone"),
     ("default_country_code: Israel\n", "1 to 3 digits"),
+    ("acl:\n  chats:\n    - {match: 'title:Mom', permissions: []}\n  chats: []\n", "line 4: 'chats' appears twice"),
+    ("acl: {default: []}\nacl: {default: [read]}\n", "appears twice"),
     ("- a\n- b\n", "expected settings"),
     ("acl: [\n", "can't read"),
 ])
@@ -114,6 +123,17 @@ def test_unknown_number_never_gets_more_than_a_phone_rule_allows():
     assert acl(("+972509999999", [C.READ])).perms(NO_PHONE) == {C.READ}
     assert acl(("+972509999999", []), ("title:Dana", ALL)).perms(NO_PHONE) == set()
     assert acl(("title:Dana", ALL), ("+972509999999", [])).perms(NO_PHONE) == ALL  # first match wins
+
+
+def test_unknown_private_id_never_gets_more_than_a_lid_rule_allows():
+    a, no_lid = acl(("jid:998@lid", [])), ChatRef("972501111111@s.whatsapp.net", "Dana", "+972501111111", None)
+    assert not a.perms(no_lid) and a.limited(no_lid)
+    other = ChatRef("972502222222@s.whatsapp.net", "Gil", "+972502222222", "997@lid")
+    assert a.perms(other) == ALL and not a.limited(other) and a.perms(GROUP) == ALL
+
+
+def test_title_rule_ignores_the_unsaved_mark():
+    assert not acl(("title:Dana", [])).perms(ChatRef("998@lid", "~Dana", "+972501111111", "998@lid"))
 
 
 def test_first_match_wins():

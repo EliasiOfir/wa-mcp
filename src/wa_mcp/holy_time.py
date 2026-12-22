@@ -24,8 +24,11 @@ class HolyTimeChecker:
         self.tz = ZoneInfo(cfg.timezone)
         self.loc = LocationInfo("here", "", cfg.timezone, cfg.latitude, cfg.longitude)
 
-    def _sunset(self, day: dt.date) -> dt.datetime:
-        return sunset(self.loc.observer, date=day, tzinfo=self.tz)
+    def _sunset(self, day: dt.date) -> dt.datetime | None:
+        try:
+            return sunset(self.loc.observer, date=day, tzinfo=self.tz)
+        except ValueError:  # far north or south, on days when the sun doesn't set or rise
+            return None
 
     def holy_name(self, day: dt.date) -> str | None:
         fest = dates.GregorianDate.from_pydate(day).festival(israel=self.cfg.israel, include_working_days=False)
@@ -36,8 +39,12 @@ class HolyTimeChecker:
         return None
 
     def window(self, day: dt.date) -> tuple[dt.datetime, dt.datetime]:
-        start = self._sunset(day - dt.timedelta(days=1)) - dt.timedelta(minutes=self.cfg.candle_lighting_minutes)
-        end = self._sunset(day) + dt.timedelta(minutes=self.cfg.havdalah_minutes)
+        before, after = self._sunset(day - dt.timedelta(days=1)), self._sunset(day)
+        # Without a sunset, block generously: from noon the day before until 03:00 the day after.
+        start = before - dt.timedelta(minutes=self.cfg.candle_lighting_minutes) if before else (
+            dt.datetime.combine(day - dt.timedelta(days=1), dt.time(12), self.tz))
+        end = after + dt.timedelta(minutes=self.cfg.havdalah_minutes) if after else (
+            dt.datetime.combine(day + dt.timedelta(days=1), dt.time(3), self.tz))
         return start, end
 
     def __call__(self, when: dt.datetime) -> str | None:
@@ -45,7 +52,7 @@ class HolyTimeChecker:
         if not self.cfg.block_shabbat_and_holidays:
             return None
         local = when.astimezone(self.tz)
-        for day in (local.date(), local.date() + dt.timedelta(days=1)):
+        for day in (local.date() - dt.timedelta(days=1), local.date(), local.date() + dt.timedelta(days=1)):
             name = self.holy_name(day)
             if not name:
                 continue

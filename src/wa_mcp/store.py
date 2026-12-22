@@ -72,6 +72,7 @@ class People:
     problem: str | None = None  # why contacts are unavailable
     phone_by_lid: dict[str, str] = field(default_factory=dict)
     lid_by_phone: dict[str, str] = field(default_factory=dict)
+    saved_ids: set[str] = field(default_factory=set)  # every known id of every saved contact
 
 
 @dataclass(frozen=True)
@@ -172,6 +173,7 @@ class Store:
         try:
             con.row_factory = sqlite3.Row
             con.execute("PRAGMA query_only = ON")
+            con.create_function("wa_has", 2, lambda text, want: want in text.casefold() if isinstance(text, str) else False, deterministic=True)
             con.execute("SELECT count(*) FROM sqlite_master").fetchone()
         except BaseException:
             con.close()
@@ -247,12 +249,15 @@ class Store:
         except StoreError:
             pass  # optional: without it, some people have no known phone number
         out.lid_by_phone = {phone: lid for lid, phone in out.phone_by_lid.items()}
+        for c in out.contacts:
+            out.saved_ids.update(filter(None, (c.jid, c.lid, c.phone, out.lid_by_phone.get(c.phone))))
         return out
 
     # --- chats
 
     def chats(self) -> list[Chat]:
         people = self.people()
+        saved_ids = people.saved_ids
         with self._open(CHATS_DB) as con:
             cols = self._cols(con, "ZWACHATSESSION")
             where = " AND ".join(["ZCONTACTJID IS NOT NULL"] + [f"IFNULL({c},0)=0" for c in ("ZREMOVED", "ZHIDDEN") if c in cols])
@@ -268,7 +273,11 @@ class Store:
             is_lid = jid.endswith("@lid")
             phone = people.phone_by_lid.get(jid) if is_lid else phone_from_jid(jid)
             lid = jid if is_lid else people.lid_by_phone.get(phone)
-            out.append(Chat(r["Z_PK"], jid, one_line(r["ZPARTNERNAME"]) or phone or jid, phone, lid,
+            title = one_line(r["ZPARTNERNAME"]) or phone or jid
+            saved = people.problem or not saved_ids.isdisjoint((jid, phone, lid))
+            if jid_kind(jid) == "person" and not saved and re.search(r"[^\W\d_]", title) and title != jid:
+                title = f"~{title.lstrip('~ ')}"  # not a saved contact, so possibly a name they chose
+            out.append(Chat(r["Z_PK"], jid, title, phone, lid,
                             r["ZUNREADCOUNT"] or 0, from_core(r["ZLASTMESSAGEDATE"]), bool(r["archived"])))
         return out
 
@@ -326,10 +335,12 @@ class Store:
                     add(f"(m.ZMESSAGEDATE, m.Z_PK) {op} (SELECT ZMESSAGEDATE, Z_PK FROM ZWAMESSAGE WHERE Z_PK=?)", anchor)
             if only_id is not None:
                 add("m.Z_PK = ?", only_id)
-            if query and "ZTITLE" in dcols:
-                add("(m.ZTEXT LIKE ? ESCAPE '\\' OR d.ZTITLE LIKE ? ESCAPE '\\')", _like(query), _like(query))
-            elif query:
-                add("m.ZTEXT LIKE ? ESCAPE '\\'", _like(query))
+            if query:
+                # LIKE is fast but ignores case only for a-z, so other cased alphabets use Python
+                cased = any(ch > "\x7f" and ch.lower() != ch.upper() for ch in query)
+                test, want = ("wa_has({}, ?)", query.casefold()) if cased else ("{} LIKE ? ESCAPE '\\'", _like(query))
+                fields = ["m.ZTEXT"] + ["d.ZTITLE"] * ("ZTITLE" in dcols)
+                add("(" + " OR ".join(map(test.format, fields)) + ")", *[want] * len(fields))
             if kinds:
                 add(f"m.ZMESSAGETYPE IN ({_marks(kinds)})", *(MEDIA_TYPES[k] for k in kinds))
             if from_me is not None:

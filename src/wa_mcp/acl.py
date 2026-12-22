@@ -26,6 +26,11 @@ class ChatRef:
         return jid_kind(self.jid) == "person"
 
 
+def plain_title(title: str) -> str:
+    """For comparing titles: ignores case, spacing and the ~ that marks an unsaved name."""
+    return one_line(title).lstrip("~").strip().casefold()
+
+
 def parse_rule(rule: str) -> tuple[str, str]:
     """Return (kind, value) with kind one of phone, lid, jid, title."""
     text = rule.strip()
@@ -42,8 +47,8 @@ def parse_rule(rule: str) -> tuple[str, str]:
             return "phone", phone
         if "@" in jid:
             return ("lid" if jid.endswith("@lid") else "jid"), jid
-    elif text.startswith("title:") and one_line(text[6:]):
-        return "title", one_line(text[6:]).casefold()
+    elif text.startswith("title:") and plain_title(text[6:]):
+        return "title", plain_title(text[6:])
     raise ConfigError(f'bad acl match {rule!r}: use "+<phone>" (in quotes), "jid:<jid>" or "title:<exact title>"')
 
 
@@ -54,7 +59,7 @@ def _matches(kind: str, value: str, chat: ChatRef) -> bool:
         return value in (chat.jid.casefold(), (chat.lid or "").casefold())
     if kind == "jid":
         return chat.jid.casefold() == value
-    return one_line(chat.title).casefold() == value
+    return plain_title(chat.title) == value
 
 
 class Acl:
@@ -64,15 +69,24 @@ class Acl:
         self.rules = [(r.match, *parse_rule(r.match), frozenset(r.permissions)) for r in cfg.chats]
 
     def perms(self, chat: ChatRef) -> frozenset[str]:
+        return self._judge(chat)[0]
+
+    def limited(self, chat: ChatRef) -> bool:
+        """True when the chat gets less than it would if its phone number and private id were both known."""
+        return self._judge(chat)[1]
+
+    def _judge(self, chat: ChatRef) -> tuple[frozenset[str], bool]:
         ceiling = None
         for _, kind, value, permissions in self.rules:
             if _matches(kind, value, chat):
-                return permissions if ceiling is None else permissions & ceiling
-            # A person known only by a private id might be the one this phone rule is about,
-            # so such a chat never gets more than the rule allows.
-            if kind == "phone" and chat.is_person and not chat.phone:
+                got = permissions if ceiling is None else permissions & ceiling
+                return got, got != permissions
+            # A person whose phone number or private id is unknown might be the one this rule
+            # is about, so such a chat never gets more than the rule allows.
+            unknown = (kind == "phone" and not chat.phone) or (kind == "lid" and not chat.lid)
+            if unknown and chat.is_person:
                 ceiling = (self.default if ceiling is None else ceiling) & permissions
-        return self.default if ceiling is None else ceiling
+        return (self.default, False) if ceiling is None else (ceiling, ceiling != self.default)
 
     def can(self, chat: ChatRef, perm: str) -> bool:
         return perm in self.perms(chat)

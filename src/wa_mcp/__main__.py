@@ -51,18 +51,21 @@ def cmd_doctor(runtime: Runtime) -> int:
         print(f"Rule matches no chat: {raw}")
     unknown = [c.title for c in chats if c.kind == "person" and not c.phone]
     if unknown:
-        print(f"{len(unknown)} people have no known phone number. Hide them by title or jid, not by phone: {', '.join(unknown[:20])}")
+        print(f"{len(unknown)} people have no known phone number, so a phone rule can't find them: {', '.join(unknown[:20])}")
+    limited = [c.title for c in chats if s.acl.limited(ref(c))]
+    if limited:
+        print(f"{len(limited)} chats are hidden or limited to be safe, because a rule might be about them: {', '.join(limited[:20])}")
     return 0
 
 
 def cmd_due(runtime: Runtime) -> int:
     """Run by launchd, where nobody sees output, so the result is stored for wa_status."""
-    queue = Queue(C.Config().queue_path)
+    queue, error = Queue(C.Config().queue_path), None
     try:
         s = runtime.service()
         queue = s.queue
         queue.report(None, utcnow())
-        error = run_due(s.cfg, queue, s.acl, s.holy, s.mac, s.audit)
+        run_due(s.cfg, queue, s.acl, s.holy, s.mac, s.audit)
     except Exception as exc:  # anything at all: a silent failure here means missed drafts
         error = f"{type(exc).__name__}: {C.one_problem(exc)}"
     queue.report(error, utcnow())

@@ -29,6 +29,19 @@ class ConfigError(ValueError):
     """A problem in config.yaml, worded for the user."""
 
 
+class _StrictLoader(yaml.SafeLoader):
+    """YAML keeps only the last of two equal keys, which could silently drop a section with hide rules."""
+
+    def construct_mapping(self, node, deep=False):
+        seen = set()
+        for key_node, _ in node.value:
+            key = self.construct_object(key_node, deep=True)
+            if key in seen:
+                raise ConfigError(f"line {key_node.start_mark.line + 1}: '{key}' appears twice in the same section")
+            seen.add(key)
+        return super().construct_mapping(node, deep)
+
+
 def _p(value: str | os.PathLike) -> Path:
     return Path(os.path.expandvars(str(value))).expanduser()
 
@@ -144,11 +157,11 @@ def _fill(target, values: dict, where: str) -> None:
 def load(path: str | os.PathLike | None = None) -> Config:
     path = _p(path) if path else DEFAULT_CONFIG_PATH
     try:
-        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        raw = yaml.load(path.read_text(encoding="utf-8"), _StrictLoader) or {}  # a SafeLoader
     except FileNotFoundError:
         # Without the file, chats the user has hidden would become readable. Refuse instead.
         raise ConfigError(f"no config at {path}. Run scripts/install.sh, or copy config.example.yaml there.") from None
-    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+    except (OSError, UnicodeDecodeError, TypeError, yaml.YAMLError) as exc:
         raise ConfigError(f"can't read {path}: {one_problem(exc)}") from None
     if not isinstance(raw, dict):
         raise ConfigError(f"{path}: expected settings, not {type(raw).__name__}")

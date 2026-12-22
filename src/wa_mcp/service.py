@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import contextvars
 import datetime as dt
+import functools
 import io
 import re
 import sys
 from pathlib import Path
 
 from . import config as C
-from .acl import Acl, ChatRef
+from .acl import Acl, ChatRef, plain_title
 from .ids import international, phone_from_jid
 from .mac import MAX_TEXT, Mac
 from .queue import Queue, compose, item_chat, next_step, utcnow
@@ -26,6 +28,25 @@ class ToolError(Exception):
 
 def ref(chat: Chat) -> ChatRef:
     return ChatRef(chat.jid, chat.title, chat.phone, chat.lid)
+
+
+_note: contextvars.ContextVar[dict] = contextvars.ContextVar("note")
+
+
+def audited(fn):
+    """Log every call with its outcome and the chats it touched, including refused and failed calls."""
+    @functools.wraps(fn)
+    def inner(self, *args, **kwargs):
+        note, error = {"chats": []}, None
+        _note.set(note)
+        try:
+            return fn(self, *args, **kwargs)
+        except Exception as exc:
+            error = type(exc).__name__
+            raise
+        finally:
+            self.audit.log(fn.__name__, ok=error is None, error=error, **note)
+    return inner
 
 
 def between(value: int | None, default: int, top: int) -> int:
@@ -53,18 +74,19 @@ class Service:
     def resolve(self, chat: str, perm: str) -> Chat:
         """Find one chat by id:<n>, phone or title. Hidden chats look as if they don't exist."""
         chat = " ".join(str(chat).split())
-        chats, want, hits = self._visible(), chat.casefold(), []
+        chats, want, hits = self._visible(), plain_title(chat), []
         if re.fullmatch(r"id:\d+", chat):
             hits = [c for c in chats if c.pk == int(chat[3:])]
         else:
             if re.fullmatch(r"\+?[\d\s()\-]{7,}", chat) and (phone := self._phone(chat)):
                 hits = [c for c in chats if c.phone == phone]
-            hits = hits or [c for c in chats if c.title.casefold() == want] or [c for c in chats if want and want in c.title.casefold()]
+            hits = hits or [c for c in chats if plain_title(c.title) == want] or [c for c in chats if want and want in c.title.casefold()]
         if not hits:
             raise ToolError(f"no chat matches '{chat}'. Use wa_chats to find it.")
         if len(hits) > 1:
             names = "; ".join(f"id:{c.pk} {c.title} ({c.kind}{', ' + c.phone if c.phone else ''})" for c in hits[:8])
             raise ToolError(f"{len(hits)} chats match '{chat}': {names}. Use the id.")
+        _note.get({}).update(chats=[hits[0].jid])
         self.acl.require(ref(hits[0]), perm)
         return hits[0]
 
@@ -121,8 +143,15 @@ class Service:
             raise ToolError("channels can't take drafts")
         return c
 
+    def _message(self, c: Chat, message_id: int) -> Message:
+        found = self.store.messages([c.pk], limit=1, only_id=message_id)
+        if not found:
+            raise ToolError(f"message {message_id} is not in '{c.title}'")
+        return found[0]
+
     # --- status
 
+    @audited
     def wa_status(self) -> str:
         try:
             missing = self.store.missing()
@@ -137,6 +166,9 @@ class Service:
         unused = len(self.acl.unused(map(ref, chats)))
         if unused:
             lines.append(f"Warning: {unused} chat rule(s) in config.yaml match no chat, so they may not hide what was intended. Run `wa-mcp doctor` to see them.")
+        limited = sum(self.acl.limited(ref(c)) for c in chats)
+        if limited:
+            lines.append(f"Note: {limited} chats are hidden or limited because WhatsApp doesn't say who they are and a rule might be about them. `wa-mcp doctor` lists them.")
         if problem := self.store.people().problem:
             lines.append(f"Warning: contacts are unavailable: {problem}")
         if problem := self.queue.job_problem():
@@ -145,6 +177,7 @@ class Service:
 
     # --- reading
 
+    @audited
     def wa_chats(self, query=None, kind=None, unread_only=False, archived=False, limit=50) -> str:
         want = " ".join((query or "").split()).casefold()
         phone = self._phone(query) if query and re.fullmatch(r"\+?[\d\s()\-]{7,}", query.strip()) else None
@@ -164,6 +197,7 @@ class Service:
             out.lines.append(f"…{len(found) - len(out.lines)} more. Narrow with query.")
         return out.text() or "No matching chats."
 
+    @audited
     def wa_unread(self, include_archived=False, limit=30) -> str:
         found = [c for c in self._readable() if c.unread and (include_archived or not c.archived)]
         shown = found[:between(limit, 30, 100)]
@@ -178,29 +212,30 @@ class Service:
             count += 1
         if count < len(found):
             out.lines.append(f"…{len(found) - count} more unread chats.")
-        self.audit.log("wa_unread", count=count)
+        _note.get().update(chats=[c.jid for c in shown[:count]])
         return out.text() or "Nothing unread."
 
+    @audited
     def wa_messages(self, chat, limit=None, since=None, until=None, before_id=None, around_id=None) -> str:
         c, n = self.resolve(chat, C.READ), self._limit(limit)
         if around_id is not None:
             if since or until or before_id is not None:
                 raise ToolError("use around_id on its own, not with since, until or before_id")
-            target = self.store.messages([c.pk], limit=1, only_id=around_id)
-            if not target:
-                raise ToolError(f"message {around_id} is not in '{c.title}'")
+            target = [self._message(c, around_id)]
             older = self.store.messages([c.pk], limit=n // 2 + 1, before_id=around_id)
             newer = self.store.messages([c.pk], limit=n // 2 + 1, after_id=around_id)
             more_older, more_newer = len(older) > n // 2, len(newer) > n // 2
             older, newer = older[-(n // 2):] if n > 1 else [], newer[:n // 2]
             msgs, focus = older + target + newer, len(older)
         else:
+            if before_id is not None:
+                self._message(c, before_id)  # an id from another chat would page from the wrong place
             msgs = self.store.messages([c.pk], limit=n + 1, before_id=before_id, since=self.parse_time(since),
                                        until=self.parse_time(until, end_of_day=True))
             more_older, more_newer = len(msgs) > n, False
             msgs = msgs[-n:]
             focus = len(msgs) - 1
-        self.audit.log("wa_messages", chat_id=c.jid, count=len(msgs))
+        _note.get().update(count=len(msgs))
         if not msgs:
             return "No messages on this Mac for that range."
 
@@ -231,6 +266,7 @@ class Service:
             lines.append(f"Newer: around_id={msgs[last].pk}")
         return "\n".join(lines)
 
+    @audited
     def wa_search(self, query, chat=None, since=None, until=None, from_me=None, limit=None) -> str:
         if not query or not query.strip():
             raise ToolError("query is required")
@@ -240,7 +276,8 @@ class Service:
         msgs = self.store.messages(list(titles), limit=n + 1, since=self.parse_time(since),
                                    until=self.parse_time(until, end_of_day=True), query=query, from_me=from_me)
         more, msgs = len(msgs) > n, msgs[-n:]
-        self.audit.log("wa_search", chat_id=chats[0].jid if chat else None, count=len(msgs))
+        found = {m.chat_pk for m in msgs}
+        _note.get().update(count=len(msgs), chats=[c.jid for c in chats if chat or c.pk in found])
         out = Budget(self.cfg.limits.response_char_budget)
         for m in reversed(msgs):  # newest first
             if not out.add(self._line(m, titles[m.chat_pk], local_time(m.when, self.tz), query=query, with_chat=not chat)):
@@ -250,6 +287,7 @@ class Service:
             out.lines.append("…more matches. Narrow by chat or dates.")
         return out.text() or "No matches on this Mac."
 
+    @audited
     def wa_chat_info(self, chat) -> str:
         c = self.resolve(chat, C.READ)
         lines = [f"id:{c.pk} {c.title} ({c.kind})", f"jid: {c.jid}"]
@@ -264,14 +302,17 @@ class Service:
 
     # --- drafts
 
+    @audited
     def wa_draft(self, chat, text, file=None) -> str:
         text, path = self._check_text(text), self._upload(file)
         c = self._draftable(chat, C.DRAFT)
         compose(self.mac, ref(c), text, path)
-        self.audit.log("wa_draft", chat_id=c.jid, prefilled=bool(c.phone), file=bool(path))
+        _note.get().update(prefilled=bool(c.phone), file=bool(path))
         return f"Opened WhatsApp. Nothing was sent. {next_step(ref(c), path)}"
 
+    @audited
     def wa_scheduled(self, action, chat=None, text=None, at=None, file=None, id=None) -> str:
+        _note.get().update(action=action)
         shown = [i for i in self.queue.items() if self.acl.perms(item_chat(i))]
         if action == "list":
             out = Budget(self.cfg.limits.response_char_budget)
@@ -285,7 +326,6 @@ class Service:
         if action == "cancel":
             if id not in [i["id"] for i in shown] or not self.queue.remove(id):
                 raise ToolError("no scheduled draft with that id (see action=list)")
-            self.audit.log("wa_scheduled", action="cancel")
             return f"Scheduled draft {id} cancelled."
         text, path = self._check_text(text), self._upload(file)
         if not chat or not at or len(at) == 10:
@@ -299,7 +339,6 @@ class Service:
         if reason := self.holy(when):
             raise ToolError(reason)
         item_id = self.queue.add(ref(c), text, when, path)
-        self.audit.log("wa_scheduled", chat_id=c.jid, action="schedule")
         problem = self.queue.job_problem()
         return (f"Scheduled draft {item_id} for '{c.title}' at {when.astimezone(self.tz):%a %d/%m %H:%M}. "
                 "It will NOT send by itself: this Mac asks, opens the draft, and you press send. The Mac must be awake."
@@ -307,28 +346,26 @@ class Service:
 
     # --- media
 
-    def _message(self, c: Chat, message_id) -> tuple[Message, Path]:
+    def _media_file(self, c: Chat, message_id) -> tuple[Message, Path]:
         if message_id is None:
             raise ToolError("message_id is required")
-        msgs = self.store.messages([c.pk], limit=1, only_id=message_id)
-        if not msgs:
-            raise ToolError(f"message {message_id} is not in '{c.title}'")
-        path = self.store.media_file(msgs[0])
+        m = self._message(c, message_id)
+        path = self.store.media_file(m)
         if path.stat().st_size > self.cfg.media.max_file_mb * 1024 * 1024:
             raise ToolError(f"file is larger than {self.cfg.media.max_file_mb} MB (media.max_file_mb)")
-        return msgs[0], path
+        return m, path
 
+    @audited
     def wa_media(self, action, chat, message_id=None, kind=None, limit=20):
+        _note.get().update(action=action)
         c = self.resolve(chat, C.READ)
         if action == "list":
             if kind and kind not in MEDIA_TYPES:
                 raise ToolError(f"kind must be one of {sorted(MEDIA_TYPES)}")
             msgs = self.store.messages([c.pk], limit=self._limit(limit), kinds=[kind] if kind else list(MEDIA_TYPES))
-            self.audit.log("wa_media", chat_id=c.jid, action=action, count=len(msgs))
             return "\n".join(self._line(m, c.title, local_time(m.when, self.tz), chars=200) + ("" if m.media_path else " (not on this Mac)")
                              for m in reversed(msgs)) or "No media."
-        _, path = self._message(c, message_id)
-        self.audit.log("wa_media", chat_id=c.jid, action=action)
+        _, path = self._media_file(c, message_id)
         return str(path) if action == "path" else self._jpeg(path)
 
     def _jpeg(self, path: Path) -> bytes:
@@ -346,16 +383,16 @@ class Service:
         except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
             raise ToolError("not a viewable image; use action=path to get the file") from None
 
+    @audited
     def wa_transcribe(self, chat, message_id, language=None) -> str:
         self.acl.require_cap(C.TRANSCRIBE)
         c = self.resolve(chat, C.READ)
-        m, path = self._message(c, message_id)
+        m, path = self._media_file(c, message_id)
         if m.kind not in ("voice", "video", "document"):
             raise ToolError(f"message {message_id} is a {m.kind}, not a recording")
         if m.duration > self.cfg.media.max_transcribe_minutes * 60:
             raise ToolError(f"recording is longer than {self.cfg.media.max_transcribe_minutes} minutes (media.max_transcribe_minutes)")
         text, lang = self.transcriber(path, self.cfg.media.whisper_model, language)
-        self.audit.log("wa_transcribe", chat_id=c.jid)
         return f"[{lang}] {text}" if text else "No speech found."
 
     # --- contacts
@@ -371,7 +408,9 @@ class Service:
         jid = c.jid or c.lid or (f"{phone[1:]}@s.whatsapp.net" if phone else "@lid")
         return not self.acl.perms(ChatRef(jid, c.name, phone, c.lid))
 
+    @audited
     def wa_contacts(self, action, query=None, phone=None, first_name=None, last_name="") -> str:
+        _note.get().update(action=action)
         if action == "search":
             want = " ".join((query or "").split()).casefold()
             if not want:
@@ -388,12 +427,12 @@ class Service:
             raise ToolError("add needs phone and first_name")
         if first_name.startswith("-") or last_name.startswith("-"):  # osascript would read it as an option
             raise ToolError("names can't start with '-'")
-        number = self._phone(phone)
+        code, digits = self.cfg.default_country_code, re.sub(r"\D", "", phone)
+        number = international(phone, code) or (phone_from_jid(digits) if digits.startswith(code) and len(digits) >= len(code) + 8 else None)
         if not number:
-            raise ToolError(f"not a phone number: {phone}")
+            raise ToolError(f"'{phone}' is not a full phone number; write it with + and the country code")
         existing = next((c for c in self._contacts() if c.phone == number), None)
         if existing:
             raise ToolError(f"{number} is already saved" + ("" if self._contact_hidden(existing) else f" as {existing.name}"))
         self.mac.add_contact(first_name, last_name, number)
-        self.audit.log("wa_contacts", action="add")
         return f"Added {' '.join(filter(None, [first_name, last_name]))} {number} to Mac Contacts. WhatsApp shows the name once your phone syncs contacts."

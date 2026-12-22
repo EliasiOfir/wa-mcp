@@ -34,7 +34,7 @@ def test_optional_tables_and_columns_can_be_absent(root):
 
 
 def test_removed_and_status_chats_are_skipped(root):
-    assert [c.title for c in Store(root).chats()] == ["Dana Levi", "Mom", "Work Team", "Dana Cohen"]
+    assert [c.title for c in Store(root).chats()] == ["Dana Levi", "Mom", "Work Team", "~Dana Cohen"]
 
 
 def test_database_is_never_writable(root):
@@ -166,6 +166,30 @@ def test_people_are_cached_until_the_file_changes(root, monkeypatch):
     assert len(loads) == 1
     add_contact_row(root, "New", "+972500000000")
     assert "New" in [c.name for c in s.people().contacts] and len(loads) == 2
+
+
+def test_search_ignores_case_in_every_alphabet(root):
+    con = sqlite3.connect(root / "ChatStorage.sqlite")
+    con.execute("UPDATE ZWAMESSAGE SET ZTEXT='Привет, Élan' WHERE Z_PK=10")
+    con.execute("UPDATE ZWAMESSAGE SET ZTEXT='פגישה מחר' WHERE Z_PK=11")
+    con.commit()
+    con.close()
+    s = Store(root)
+    for query, pk in (("привет", 10), ("ÉLAN", 10), ("פגישה", 11), ("TUESDAY", None)):
+        assert [m.pk for m in s.messages([DANA], limit=9, query=query)] == ([pk] if pk else [])
+
+
+def test_unsaved_people_are_marked(root):
+    con = sqlite3.connect(root / "ChatStorage.sqlite")
+    con.execute("UPDATE ZWACHATSESSION SET ZPARTNERNAME='+972 50-333-3333', ZREMOVED=0 WHERE Z_PK=5")
+    con.commit()
+    con.close()
+    s = Store(root)
+    assert [c.title for c in s.chats()][-2:] == ["~Dana Cohen", "+972 50-333-3333"]  # a bare number needs no mark
+    add_contact_row(root, "Dana Cohen", "050-555-5555", lid="99887766@lid")
+    assert "Dana Cohen" in [c.title for c in s.chats()]
+    (root / "ContactsV2.sqlite").unlink()
+    assert not any(c.title.startswith("~") for c in s.chats())  # without contacts there is nothing to compare with
 
 
 def test_quoted_stanza_rejects_junk():
