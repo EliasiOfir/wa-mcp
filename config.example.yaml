@@ -1,0 +1,44 @@
+# Copy to ~/.config/wa-mcp/config.yaml. There are no secrets: wa-mcp has no WhatsApp login.
+
+default_country_code: "972"   # used for numbers typed as 05x-xxxxxxx
+
+acl:
+  # Applies to every chat without a rule below. Options: read, draft.
+  # 'schedule' is refused here on purpose: grant it per chat.
+  default: [read, draft]
+
+  # First match wins. match: "+<phone>", "jid:<jid from wa_chat_info>" or "title:<exact title>".
+  # An empty permission list hides a chat from Claude completely.
+  chats: []
+  #  - match: "+972501234567"
+  #    permissions: [read, draft, schedule]
+  #  - match: "title:Family"
+  #    permissions: []
+
+  # Account-wide switches.
+  capabilities: [contacts_add, transcribe]
+
+limits:
+  default_messages: 30
+  max_messages: 100
+  max_chars_per_message: 800
+  response_char_budget: 20000
+
+media:
+  # Only files inside these folders can go with a draft.
+  upload_dirs:
+    - ~/Documents/wa-out
+  image_max_px: 1024
+  max_file_mb: 50
+  whisper_model: large-v3-turbo   # smaller and faster: small, medium
+
+schedule:
+  min_lead_minutes: 10
+  max_days_ahead: 30
+  timezone: Asia/Jerusalem
+  block_shabbat_and_holidays: true
+  israel: true                # false = two-day Yom Tov
+  latitude: 31.778            # Jerusalem; used for candle lighting / nightfall
+  longitude: 35.235
+  candle_lighting_minutes: 40
+  havdalah_minutes: 42
