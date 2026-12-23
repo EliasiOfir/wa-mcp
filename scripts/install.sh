@@ -31,6 +31,8 @@ SPEC="$REPO[transcribe]"
 say "Python"
 if command -v uv >/dev/null 2>&1; then
   # Not the newest Python: speech to text needs onnxruntime, which has no build for it at first (3.15 as of 12/2026)
+  # wa-mcp gets a Python of its own, because it needs Full Disk Access and uv's usual one is shared with other tools.
+  export UV_PYTHON_INSTALL_DIR="$REPO/.python" UV_MANAGED_PYTHON=1
   uv venv --quiet --seed --allow-existing --python 3.13 "$VENV"
   uv pip install --quiet --python "$VENV/bin/python" -e "$SPEC"
 else
@@ -94,6 +96,7 @@ cat <<MSG
 1. To hide chats from Claude, edit the acl section in $CFG. Changes apply at once.
 2. System Settings > Privacy & Security > Full Disk Access: press +, then Cmd-Shift-G, and add this program:
    $("$VENV/bin/python" -c 'import os, sys; print(os.path.realpath(sys.executable))')
-3. Open Claude desktop and ask it to run wa_status. If access is still blocked, turn on Claude in the list from step 2.
+   Claude itself doesn't need to be on that list for wa-mcp.
+3. Open Claude desktop and ask it to run wa_status.
 Update later with: git -C "$REPO" pull && "$REPO/scripts/install.sh"
 MSG

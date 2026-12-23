@@ -6,3 +6,4 @@ venv/
 config.yaml
 .pytest_cache/
 dist/
+.python/

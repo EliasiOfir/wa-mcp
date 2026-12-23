@@ -138,8 +138,8 @@ class Store:
         except PermissionError:
             raise StoreError("macOS blocked access to WhatsApp's data. On the Mac that runs wa-mcp, open System Settings > Privacy & "
                              "Security > Full Disk Access, press +, then Cmd-Shift-G, and add this program: "
-                             f"{Path(sys.executable).resolve()} . Then quit and reopen Claude. If access is still blocked, turn on Claude in "
-                             "the same list.") from None
+                             f"{Path(sys.executable).resolve()} . Then quit and reopen Claude. Turning on Claude itself doesn't help, "
+                             "because it starts local servers with their own permissions.") from None
         tmp = con = None
         try:
             try:

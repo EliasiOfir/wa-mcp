@@ -62,8 +62,8 @@ The installer is safe to run again, for example after `git pull`:
 
 Then:
 1. Hide the chats that should stay private in `~/.config/wa-mcp/config.yaml`.
-2. Open System Settings → Privacy & Security → Full Disk Access, press +, then Cmd-Shift-G, and add the Python program that the installer names. This gives every program that uses that Python access to all your files, not only WhatsApp's. An update of Python can change its path, and then you add it again.
-3. Open Claude desktop and ask it to run `wa_status`. If access is still blocked, turn on Claude in the same list, and quit and reopen it.
+2. Open System Settings → Privacy & Security → Full Disk Access, press +, then Cmd-Shift-G, and add the Python program that the installer names. Claude desktop starts local servers with their own permissions, so turning on Claude itself doesn't help. This access covers all your files, not only WhatsApp's, so with `uv` the installer gives wa-mcp a Python that nothing else uses.
+3. Open Claude desktop and ask it to run `wa_status`.
 
 The first added contact makes macOS ask, on that Mac's screen, for permission to control Contacts. The contact reaches your phone only if both use the same contacts account, such as iCloud.
 

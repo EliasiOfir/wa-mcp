@@ -17,6 +17,6 @@ fi
 if ask "Delete config (~/.config/wa-mcp)?"; then
   rm -rf "$HOME/.config/wa-mcp"
 fi
-rm -rf "$REPO/.venv"
+rm -rf "$REPO/.venv" "$REPO/.python"
 echo "Left in place: the speech model in ~/.cache/huggingface/hub, ~/Documents/wa-out, and backups of Claude's config."
 echo "Done. Quit and reopen Claude desktop, and remove the Full Disk Access you added for wa-mcp if nothing else needs it."
