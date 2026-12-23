@@ -24,6 +24,7 @@ class ChatRef:
     title: str
     phone: str | None = None  # "+972..." when known; always None for groups
     lid: str | None = None  # WhatsApp's private id for a person, when known
+    unsure_name: bool = False  # contacts couldn't be read, so the title may not be the saved name
 
     @property
     def is_person(self) -> bool:
@@ -87,9 +88,10 @@ class Acl:
             if _matches(kind, value, chat):
                 got = permissions if ceiling is None else permissions & ceiling
                 return got, got != permissions
-            # A person whose phone number or private id is unknown might be the one this rule
-            # is about, so such a chat never gets more than the rule allows.
-            unknown = (kind == "phone" and not chat.phone) or (kind == "lid" and not chat.lid)
+            # A person whose phone number, private id or saved name is unknown might be the one this
+            # rule is about, so such a chat never gets more than the rule allows.
+            unknown = ((kind == "phone" and not chat.phone) or (kind == "lid" and not chat.lid)
+                       or (kind == "title" and chat.unsure_name))
             if unknown and chat.is_person:
                 ceiling = (self.default if ceiling is None else ceiling) & permissions
         return (self.default, False) if ceiling is None else (ceiling, ceiling != self.default)

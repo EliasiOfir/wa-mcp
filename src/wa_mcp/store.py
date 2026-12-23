@@ -11,6 +11,7 @@ import datetime as dt
 import re
 import shutil
 import sqlite3
+import sys
 import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -18,6 +19,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from .ids import international, jid_kind, lid_from, one_line, phone_from_jid
+from .util import cli
 
 EPOCH = 978307200  # Core Data dates count from 2001-01-01 UTC
 CHATS_DB, CONTACTS_DB, LID_DB = "ChatStorage.sqlite", "ContactsV2.sqlite", "LID.sqlite"
@@ -51,6 +53,7 @@ class Chat:
     unread: int  # -1: marked as unread by hand
     last: dt.datetime | None
     archived: bool
+    unsure_name: bool = False  # contacts couldn't be read, so the title may not be the saved name
 
     @property
     def kind(self) -> str:
@@ -133,9 +136,10 @@ class Store:
         except FileNotFoundError:
             raise StoreError(f"{name} not found. Is the WhatsApp Mac app installed and linked to your phone?") from None
         except PermissionError:
-            raise StoreError("macOS blocked access to WhatsApp's data. Give Full Disk Access to Claude "
-                             "(System Settings > Privacy & Security > Full Disk Access), then restart Claude. "
-                             "Run wa_status for the exact program to add if that is not enough.") from None
+            raise StoreError("macOS blocked access to WhatsApp's data. On the Mac that runs wa-mcp, open System Settings > Privacy & "
+                             "Security > Full Disk Access, press +, then Cmd-Shift-G, and add this program: "
+                             f"{Path(sys.executable).resolve()} . Then quit and reopen Claude. If access is still blocked, turn on Claude in "
+                             "the same list.") from None
         tmp = con = None
         try:
             try:
@@ -152,7 +156,7 @@ class Store:
                 con = self._connect(copy, "mode=rw")
             yield con
         except (sqlite3.DatabaseError, OSError) as exc:
-            raise StoreError(f"could not read {name}: {exc}. Run `wa-mcp doctor` to check the database layout.") from exc
+            raise StoreError(f"could not read {name}: {exc}. To check the database layout, run: {cli('doctor')}") from exc
         finally:
             if con is not None:
                 con.close()
@@ -281,7 +285,8 @@ class Store:
             elif jid_kind(jid) == "person" and not people.problem and re.search(r"[^\W\d_]", title) and title != jid:
                 title = f"~{title.lstrip('~ ')}"  # not a saved contact, so possibly a name they chose
             out.append(Chat(r["Z_PK"], jid, title, phone, lid,
-                            r["ZUNREADCOUNT"] or 0, from_core(r["ZLASTMESSAGEDATE"]), bool(r["archived"])))
+                            r["ZUNREADCOUNT"] or 0, from_core(r["ZLASTMESSAGEDATE"]), bool(r["archived"]),
+                            jid_kind(jid) == "person" and bool(people.problem)))
         return out
 
     def members(self, chat_pk: int) -> list[dict]:
@@ -397,11 +402,11 @@ class Store:
     def media_file(self, msg: Message) -> Path:
         """Local file of a message, confined to WhatsApp's own Message folder."""
         if not msg.media_path:
-            raise StoreError("no local file: open the message in WhatsApp once so it downloads to this Mac")
+            raise StoreError("no local file: open the message once in WhatsApp on the Mac that runs wa-mcp, so it downloads there")
         base = (self.root / "Message").resolve()
         path = (base / msg.media_path.lstrip("/")).resolve()
         if not path.is_relative_to(base):
             raise StoreError("media path is outside WhatsApp's folder")
         if not path.is_file():
-            raise StoreError("the file is not on this Mac: open the message in WhatsApp to download it")
+            raise StoreError("the file is not on the Mac that runs wa-mcp: open the message in WhatsApp there to download it")
         return path

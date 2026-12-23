@@ -66,4 +66,7 @@ def chat_link(phone: str, text: str) -> str | None:
     if len(text) > MAX_LINK_TEXT:
         return None
     keep = lambda ch: ch > "\x7f" and unicodedata.category(ch)[0] not in "CZ"  # not spaces, controls or direction marks
-    return f"https://wa.me/{phone[1:]}?text=" + "".join(ch if keep(ch) else quote(ch, safe="", errors="replace") for ch in text)
+    body = "".join(ch if keep(ch) else quote(ch, safe="", errors="replace") for ch in text)
+    if text[-1:] in tuple(".-_~"):  # apps leave these out when they turn a bare link at the end of a sentence into a tap target
+        body = f"{body[:-1]}%{ord(text[-1]):02X}"
+    return f"https://wa.me/{phone[1:]}?text={body}"

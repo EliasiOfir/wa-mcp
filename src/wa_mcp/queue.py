@@ -21,6 +21,7 @@ from .util import clip
 
 SNOOZE = dt.timedelta(minutes=10)
 KEEP_OPENED = dt.timedelta(hours=24)  # so the text can be recovered if the draft was lost
+ASK_FOR = dt.timedelta(minutes=10)  # how long an unanswered dialog stays up (ASK_SCRIPT in mac.py)
 STALE = dt.timedelta(minutes=15)  # longer than one unanswered dialog
 GAP = dt.timedelta(minutes=3)  # time to send one draft before the next one replaces the clipboard or message box
 
@@ -102,11 +103,11 @@ class Queue:
         except (OSError, ValueError):
             return "the reminder job has not run yet; run scripts/install.sh"
         if status["error"]:
-            return f"the reminder job failed: {status['error']}"
+            return f"the reminder job failed; the reason is in {self.status_path}"
         if (now or utcnow()) - dt.datetime.fromisoformat(status["ran"]) > STALE:
             return "the reminder job has stopped; run scripts/install.sh again"
         failed = next((i for i in self.items() if i.get("error")), None)
-        return f"draft {failed['id']} could not be offered and will be tried again: {failed['error']}" if failed else None
+        return f"draft {failed['id']} could not be offered and will be tried again; the reason is in {self.path}" if failed else None
 
 
 def item_chat(item: dict) -> ChatRef:
@@ -147,7 +148,7 @@ def run_due(cfg: C.Config, queue: Queue, acl: Acl, holy, mac: Mac, audit, now: C
         at = dt.datetime.fromisoformat(item["at"])
         if item["id"] in opened or at > moment:
             continue
-        if holy(moment):  # the Mac woke up on Shabbat or Yom Tov: wait until it is over
+        if holy(moment) or holy(moment + ASK_FOR):  # wait until Shabbat or Yom Tov is over, and don't let a dialog run into it
             return
         if not acl.can(chat, C.SCHEDULE):
             queue.remove(item["id"])
@@ -156,7 +157,8 @@ def run_due(cfg: C.Config, queue: Queue, acl: Acl, holy, mac: Mac, audit, now: C
         file = cfg.media.upload(item["file"]) if item["file"] else None
         lost = f"\n\nThe file {Path(item['file']).name} is no longer in the upload folder." if item["file"] and not file else ""
         try:
-            answer = mac.ask_due(f"To: {chat.title}\nDue: {at.astimezone(holy.tz):%a %d/%m %H:%M}\n\n"
+            due = dt.datetime.fromisoformat(item.get("due") or item["at"])
+            answer = mac.ask_due(f"To: {chat.title}\nDue: {due.astimezone(holy.tz):%a %d/%m %H:%M}\n\n"
                                  f"{clip(item['text'], 600)}\n\n{next_step(chat, file)}{lost}")
             if queue.get(item["id"]) is None:  # cancelled while the dialog was open
                 continue
@@ -167,11 +169,13 @@ def run_due(cfg: C.Config, queue: Queue, acl: Acl, holy, mac: Mac, audit, now: C
                 queue.remove(item["id"])
             else:
                 answer = "Snooze"
-                queue.update(item["id"], at=now() + SNOOZE, error=None)
+                queue.update(item["id"], at=now() + SNOOZE, due=item.get("due") or item["at"], error=None)
         except MacError as exc:
-            queue.update(item["id"], at=now() + SNOOZE, error=str(exc))
+            queue.update(item["id"], at=now() + SNOOZE, due=item.get("due") or item["at"], error=str(exc))
+            queue.report(None, now())
             audit.log("due", chats=[chat.jid], ok=False, outcome="failed")
             continue
+        queue.report(None, now())  # several unanswered dialogs in a row take longer than STALE
         audit.log("due", chats=[chat.jid], outcome=answer)
         if answer == "Open draft":
             return

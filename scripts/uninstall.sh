@@ -7,7 +7,7 @@ LABEL="com.wa-mcp.due"
 
 ask() { read -r -p "$1 [y/N] " a; [[ "$a" =~ ^[Yy]$ ]]; }
 
-python3 "$REPO/scripts/claude_config.py" remove || true
+python3 "$REPO/scripts/claude_config.py" remove || { echo "Could not change Claude's config, so nothing was removed. Fix that file and run this again."; exit 1; }
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
 rm -f "$HOME/Library/LaunchAgents/$LABEL.plist" "$HOME/Library/Logs/wa-mcp-due.log"
 
@@ -18,5 +18,5 @@ if ask "Delete config (~/.config/wa-mcp)?"; then
   rm -rf "$HOME/.config/wa-mcp"
 fi
 rm -rf "$REPO/.venv"
-echo "The speech model, if downloaded, stays in ~/.cache/huggingface/hub."
-echo "Done. Also turn off Full Disk Access for Claude if nothing else needs it."
+echo "Left in place: the speech model in ~/.cache/huggingface/hub, ~/Documents/wa-out, and backups of Claude's config."
+echo "Done. Quit and reopen Claude desktop, and remove the Full Disk Access you added for wa-mcp if nothing else needs it."

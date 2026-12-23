@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Install wa-mcp on macOS: venv, config, reminder job, Claude desktop entry.
-# Safe to re-run: it keeps an existing config. NO_TRANSCRIBE=1 skips speech to text and its model.
+# Safe to re-run: it keeps an existing config.
+#   LINKS_ONLY=1     for a Mac nobody sits at: drafts come as links and nothing opens there
+#   NO_TRANSCRIBE=1  skips speech to text and its model
 set -euo pipefail
+export PATH="$HOME/.local/bin:$PATH"  # where uv installs itself, which is not always on the PATH
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 VENV="$REPO/.venv"
@@ -17,6 +20,10 @@ say() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 
 [[ "$(uname)" == "Darwin" ]] || { echo "wa-mcp needs macOS and the WhatsApp Mac app."; exit 1; }
 [[ -d /Applications/WhatsApp.app ]] || echo "Warning: /Applications/WhatsApp.app not found. Install it and link it to your phone."
+
+if pgrep -xq Claude && [[ -t 0 ]]; then
+  read -r -p "Claude desktop is open and could overwrite the change to its config. Quit it (Cmd-Q), then press Enter. " _
+fi
 
 SPEC="$REPO[transcribe]"
 [[ "${NO_TRANSCRIBE:-0}" == "1" ]] && SPEC="$REPO"
@@ -42,7 +49,11 @@ chmod 700 "$CFG_DIR"
 if [[ -f "$CFG" ]]; then
   echo "Keeping existing $CFG"
 else
-  cp "$REPO/config.example.yaml" "$CFG"
+  if [[ "${LINKS_ONLY:-0}" == "1" ]]; then
+    sed 's/open_on_this_mac: true/open_on_this_mac: false/' "$REPO/config.example.yaml" > "$CFG"
+  else
+    cp "$REPO/config.example.yaml" "$CFG"
+  fi
   chmod 600 "$CFG"
   echo "Created $CFG (edit the acl section to hide chats or grant 'schedule')"
 fi
@@ -73,14 +84,16 @@ say "Claude desktop"
 
 if [[ "${NO_TRANSCRIBE:-0}" != "1" ]]; then
   say "Speech model for voice notes (a large download, once)"
+  echo "This can take many minutes and shows no progress. Everything else is set up, so you can also stop it"
+  echo "with Ctrl-C and run it later: $BIN model"
   "$BIN" model || echo "Skipped. Voice notes won't work until you run: $BIN model"
 fi
 
 say "Done"
 cat <<MSG
-1. System Settings > Privacy & Security > Full Disk Access: turn on Claude.
-2. Quit and reopen Claude desktop.
-3. Ask Claude to run wa_status. If access is still blocked, it names the program to add in step 1.
-4. To hide chats from Claude, edit $CFG. Changes apply at once.
-Update later with: git pull && $0
+1. To hide chats from Claude, edit the acl section in $CFG. Changes apply at once.
+2. System Settings > Privacy & Security > Full Disk Access: press +, then Cmd-Shift-G, and add this program:
+   $("$VENV/bin/python" -c 'import os, sys; print(os.path.realpath(sys.executable))')
+3. Open Claude desktop and ask it to run wa_status. If access is still blocked, turn on Claude in the list from step 2.
+Update later with: git -C "$REPO" pull && "$REPO/scripts/install.sh"
 MSG

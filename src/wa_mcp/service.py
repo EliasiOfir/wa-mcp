@@ -7,7 +7,6 @@ import datetime as dt
 import functools
 import io
 import re
-import sys
 from pathlib import Path
 
 from . import config as C
@@ -17,9 +16,10 @@ from .mac import MAX_TEXT, Mac
 from .queue import Queue, compose, item_chat, next_step, utcnow
 from .store import MEDIA_TYPES, Chat, Contact, Message, Store, StoreError
 from .transcribe import transcribe
-from .util import Audit, Budget, clip, excerpt, local_time
+from .util import Audit, Budget, clip, cli, excerpt, local_time
 
 SEARCH_EXCERPT = 300
+OLD = dt.timedelta(hours=24)  # without a new message, WhatsApp on this Mac may be closed or unlinked
 
 
 class ToolError(Exception):
@@ -27,7 +27,7 @@ class ToolError(Exception):
 
 
 def ref(chat: Chat) -> ChatRef:
-    return ChatRef(chat.jid, chat.title, chat.phone, chat.lid)
+    return ChatRef(chat.jid, chat.title, chat.phone, chat.lid, chat.unsure_name)
 
 
 _note: contextvars.ContextVar[dict] = contextvars.ContextVar("note")
@@ -159,19 +159,23 @@ class Service:
                 return f"Not working: WhatsApp's database layout changed; missing: {', '.join(missing)}. wa-mcp needs an update."
             s, chats = self.store.stats(), self.store.chats()
         except StoreError as exc:
-            return f"Not working: {exc}\nServer program (add this to Full Disk Access if adding Claude is not enough): {Path(sys.executable).resolve()}"
+            return f"Not working: {exc}"
         visible = sum(bool(self.acl.perms(ref(c))) for c in chats)
         lines = [f"OK. {visible} chats available. Messages on this Mac run from {local_time(s['oldest'], self.tz)} to {local_time(s['newest'], self.tz)}. "
                  "Older ones may exist only on the phone. New ones arrive only while the WhatsApp app is running."]
+        if s["newest"] and utcnow() - s["newest"] > OLD:
+            lines.append(f"Warning: nothing new since {local_time(s['newest'], self.tz)}. Check that WhatsApp on the Mac that runs wa-mcp is open and still linked to the phone.")
+        lines.append("Drafts: " + ("open in WhatsApp on this Mac, and people also get a link." if self.cfg.drafts.open_on_this_mac
+                                   else "links only; nothing opens on the Mac that runs wa-mcp."))
         unused = len(self.acl.unused(map(ref, chats)))
         if unused:
-            lines.append(f"Warning: {unused} chat rule(s) in config.yaml match no chat, so they may not hide what was intended. Run `wa-mcp doctor` to see them.")
+            lines.append(f"Warning: {unused} chat rule(s) in config.yaml match no chat, so they may not hide what was intended. To see them, run: {cli('doctor')}")
         limited = sum(self.acl.limited(ref(c)) for c in chats)
         if limited:
-            lines.append(f"Note: {limited} chats are hidden or limited because WhatsApp doesn't say who they are and a rule might be about them. `wa-mcp doctor` lists them.")
+            lines.append(f"Note: {limited} chats are hidden or limited because WhatsApp doesn't say who they are and a rule might be about them. To list them, run: {cli('doctor')}")
         if problem := self.store.people().problem:
             lines.append(f"Warning: contacts are unavailable: {problem}")
-        if problem := self.queue.job_problem():
+        if self.cfg.drafts.open_on_this_mac and (problem := self.queue.job_problem()):
             lines.append(f"Warning: scheduled drafts won't be offered: {problem}")
         return "\n".join(lines)
 
@@ -199,7 +203,8 @@ class Service:
 
     @audited
     def wa_unread(self, include_archived=False, limit=30) -> str:
-        found = [c for c in self._readable() if c.unread and (include_archived or not c.archived)]
+        chats = self._readable()
+        found = [c for c in chats if c.unread and (include_archived or not c.archived)]
         shown = found[:between(limit, 30, 100)]
         last = self.store.last_messages([c.pk for c in shown])
         out, count = Budget(self.cfg.limits.response_char_budget), 0
@@ -213,7 +218,8 @@ class Service:
         if count < len(found):
             out.lines.append(f"…{len(found) - count} more unread chats.")
         _note.get().update(chats=[c.jid for c in shown[:count]])
-        return out.text() or "Nothing unread."
+        newest = max((c.last for c in chats if c.last), default=None)
+        return (out.text() or "Nothing unread.") + f"\n(Newest message on the Mac that runs wa-mcp: {local_time(newest, self.tz)}.)"
 
     @audited
     def wa_messages(self, chat, limit=None, since=None, until=None, before_id=None, around_id=None) -> str:
@@ -321,20 +327,28 @@ class Service:
                 why = "The text is too long for a link" if c.phone else "WhatsApp can't pre-fill this chat"
                 out.append(f"{why}. Show the user the text to copy and paste into '{c.title}'.")
             if path:
-                out.append(f"A link can't carry the file. It is on this Mac: {path}")
+                out.append(f"A link can't carry a file. {path.name} is on the Mac that runs wa-mcp; the user attaches their own copy on the device they send from.")
         return "\n".join(out)
+
+    def _scheduled(self) -> list[dict]:
+        """Waiting drafts for chats that aren't hidden, judged by each chat's current title."""
+        items = self.queue.items()
+        now = {c.jid: ref(c) for c in self.store.chats()} if items else {}
+        return [i for i in items if self.acl.perms(now.get(i["jid"]) or item_chat(i)) and self.acl.perms(item_chat(i))]
 
     @audited
     def wa_scheduled(self, action, chat=None, text=None, at=None, file=None, id=None) -> str:
         _note.get().update(action=action)
-        shown = [i for i in self.queue.items() if self.acl.perms(item_chat(i))]
+        shown = self._scheduled()
         if action == "list":
             out = Budget(self.cfg.limits.response_char_budget)
             for i in shown:
-                when = dt.datetime.fromisoformat(i["at"]).astimezone(self.tz)
-                state = " (already opened, kept for 24 h)" if i.get("opened") else ""
+                if id not in (None, i["id"]):
+                    continue
+                when = dt.datetime.fromisoformat(i.get("due") or i["at"]).astimezone(self.tz)
+                state = " (already opened, kept for 24 h)" if i.get("opened") else " (due, not answered yet)" if i.get("due") else ""
                 attached = f" [file {Path(i['file']).name}]" if i["file"] else ""
-                if not out.add(f"{i['id']}. {when:%a %d/%m %H:%M} {i['title']}{state}: {clip(i['text'], 200)}{attached}"):
+                if not out.add(f"{i['id']}. {when:%a %d/%m %H:%M} {i['title']}{state}: {clip(i['text'], 200) if id is None else i['text']}{attached}"):
                     break
             return out.text("Cancel some first.") or "No scheduled drafts."
         if action == "cancel":
@@ -352,6 +366,14 @@ class Service:
             raise ToolError(f"time must be within {rules.max_days_ahead} days")
         if reason := self.holy(when):
             raise ToolError(reason)
+        if not self.cfg.drafts.open_on_this_mac:
+            link = chat_link(c.phone, text) if c.phone else None
+            return (f"Nothing is scheduled yet: a reminder from wa-mcp would show only on the Mac that runs it. The chat and time are allowed. "
+                    f"Add an event to the user's calendar at {when.astimezone(self.tz):%a %d/%m/%Y %H:%M}, titled 'WhatsApp to {c.title}', with an alert at the start. "
+                    + (f"Put this link in its description, exactly as given: {link}\nThe user taps it and presses send." if link else
+                       "Put the message text in its description. The user copies it into the chat and presses send.")
+                    + (f" They attach {path.name} themselves." if path else "")
+                    + " If you have no calendar tool, tell the user it is not scheduled.")
         item_id = self.queue.add(ref(c), text, when, path)
         problem = self.queue.job_problem()
         return (f"Scheduled draft {item_id} for '{c.title}' at {when.astimezone(self.tz):%a %d/%m %H:%M}. "
@@ -449,4 +471,5 @@ class Service:
         if existing:
             raise ToolError(f"{number} is already saved" + ("" if self._contact_hidden(existing) else f" as {existing.name}"))
         self.mac.add_contact(first_name, last_name, number)
-        return f"Added {' '.join(filter(None, [first_name, last_name]))} {number} to Mac Contacts. WhatsApp shows the name once your phone syncs contacts."
+        return (f"Added {' '.join(filter(None, [first_name, last_name]))} {number} to Contacts on the Mac that runs wa-mcp. It reaches the phone, and then "
+                "WhatsApp, only if both use the same contacts account, such as iCloud. That can take a while, so don't add it again.")

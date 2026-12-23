@@ -179,3 +179,5 @@ def test_link_keeps_letters_and_encodes_everything_that_could_break_it():
     link = chat_link("+972501111111", text)
     assert parse_qs(urlsplit(link).query) == {"text": [text]} and urlsplit(link).fragment == ""
     assert not set(" \n()&\u202e\u200d") & set(link)
+    for end, code in ((".", "%2E"), ("...", "..%2E"), ("_", "%5F")):  # a bare link loses these at its end when tapped
+        assert chat_link("+972501111111", "ok" + end).endswith("ok" + code)

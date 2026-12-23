@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import sys
 from pathlib import Path
 
 
@@ -25,6 +26,11 @@ class Audit:
         fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         with os.fdopen(fd, "a") as fh:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def cli(command: str) -> str:
+    """How to run a wa-mcp command in a terminal: it is not on the PATH."""
+    return f"{Path(sys.prefix) / 'bin' / 'wa-mcp'} {command}"
 
 
 def clip(text: str, limit: int) -> str:

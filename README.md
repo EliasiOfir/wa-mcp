@@ -61,17 +61,26 @@ The installer is safe to run again, for example after `git pull`:
 5. It downloads the speech model for voice notes from Hugging Face. This is a large download. Set `NO_TRANSCRIBE=1` to leave out transcription.
 
 Then:
-1. Open System Settings → Privacy & Security → Full Disk Access and turn on Claude. This gives Claude desktop, and the local servers it starts, access to all your files, not only WhatsApp's.
-2. Quit and reopen Claude desktop.
-3. Ask Claude to run `wa_status`. If access is still blocked, it names the program to add in step 1.
+1. Hide the chats that should stay private in `~/.config/wa-mcp/config.yaml`.
+2. Open System Settings → Privacy & Security → Full Disk Access, press +, then Cmd-Shift-G, and add the Python program that the installer names. This gives every program that uses that Python access to all your files, not only WhatsApp's. An update of Python can change its path, and then you add it again.
+3. Open Claude desktop and ask it to run `wa_status`. If access is still blocked, turn on Claude in the same list, and quit and reopen it.
 
-The first added contact makes macOS ask for permission to control Contacts.
+The first added contact makes macOS ask, on that Mac's screen, for permission to control Contacts. The contact reaches your phone only if both use the same contacts account, such as iCloud.
 
 ### On a Mac you don't sit at
 
-wa-mcp has to run on a Mac that has the WhatsApp app and Claude desktop, for example a Mac mini that is always on. WhatsApp doesn't sync drafts between devices, so there set `drafts.open_on_this_mac: false`. `wa_draft` then opens nothing on that Mac and only gives a link. Tap it on your phone or another computer, and WhatsApp opens there with the text filled in. The link is WhatsApp's own `wa.me` format. If it opens in a browser first, the text passes through WhatsApp's website.
+wa-mcp has to run on a Mac that has the WhatsApp app and Claude desktop, for example a Mac mini that is always on. Install it there with:
 
-Links work for people, with up to 1,000 characters and no file. For groups, copy the text. Reminders for scheduled drafts still appear only on the Mac that runs wa-mcp.
+```bash
+LINKS_ONLY=1 ./scripts/install.sh
+```
+
+This sets `drafts.open_on_this_mac: false`, which changes three things:
+- **Drafts come as links.** WhatsApp doesn't sync drafts between devices, so nothing opens on that Mac. Tap the link on your phone or another computer, and WhatsApp opens there with the text filled in. The link is WhatsApp's own `wa.me` format. If it opens in a browser first, the text passes through WhatsApp's website. Links work for people, with up to 1,000 characters. For groups, copy the text.
+- **Scheduled drafts become calendar events.** `wa_scheduled` checks the chat and the time, and then asks Claude to add an event with the link to your calendar. That needs a calendar connected to Claude, and the message text is stored in the event.
+- **You attach files yourself**, on the device you send from.
+
+Keep WhatsApp and Claude desktop open on that Mac, and add both to its Login Items. If WhatsApp closes or gets unlinked, wa-mcp sees no new messages. `wa_status` warns after a day without any.
 
 | Command | Does |
 |---|---|
@@ -95,7 +104,8 @@ The tests use a made-up database with the same layout and never open WhatsApp. O
 - **Many files are not on the Mac.** WhatsApp for Mac clears its media cache, so an older photo or voice note may have to be opened in WhatsApp once before Claude can view or transcribe it.
 - **Opening a draft opens the chat**, which marks it as read, may show blue ticks, and may replace text you had already typed there. Reading with the other tools does not.
 - **Chats locked in WhatsApp** are not treated specially. Hide them in the config.
-- **Phone rules need the number as WhatsApp stores it.** A few countries, such as Mexico and Brazil, have two forms of the same number. Run `wa-mcp doctor` after adding a rule to check that it matches a chat.
+- **Phone rules need the number as WhatsApp stores it.** A few countries, such as Mexico and Brazil, have two forms of the same number. Run `.venv/bin/wa-mcp doctor` after adding a rule to check that it matches a chat.
 - **Files can't be attached to a draft automatically.** The file is shown in Finder for you to drag in.
-- **Scheduled drafts don't send.** The Mac must be awake and you must be there. Drafts due together are offered one at a time, a few minutes apart. For real scheduled sending, use WhatsApp's own scheduler on your phone.
-- Marking as read, WhatsApp lists, creating groups, reactions, edits and poll results are not available.
+- **Scheduled drafts don't send.** With reminders on the Mac, it must be awake and you must be there. Drafts due together are offered one at a time, a few minutes apart. For real scheduled sending, use WhatsApp's own scheduler on your phone.
+- **You can draft only in chats that already exist** in WhatsApp on that Mac, not to a new contact.
+- Marking as read, pinning, muting, WhatsApp lists, creating, managing or leaving groups, reactions, edits and poll results are not available.

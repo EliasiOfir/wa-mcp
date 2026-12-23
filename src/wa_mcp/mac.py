@@ -79,4 +79,8 @@ class Mac:
         return self._exec(["/usr/bin/osascript", "-e", ASK_SCRIPT, message], timeout=660)
 
     def add_contact(self, first: str, last: str, phone: str) -> None:
-        self._exec(["/usr/bin/osascript", "-e", ADD_CONTACT_SCRIPT, first, last, phone], timeout=60)
+        try:
+            self._exec(["/usr/bin/osascript", "-e", ADD_CONTACT_SCRIPT, first, last, phone], timeout=60)
+        except MacError as exc:
+            raise MacError(f"the contact was probably not added: {exc}. The first time, macOS asks on the screen of the Mac that runs "
+                           "wa-mcp to allow control of Contacts, so someone has to approve it there.") from None
