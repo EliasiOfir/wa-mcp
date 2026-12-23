@@ -8,10 +8,10 @@ import pytest
 from conftest import TEAM, add_contact_row
 
 from wa_mcp import config as C
-from wa_mcp.acl import AclError
+from wa_mcp.acl import AclError, ChatRef
 from wa_mcp.mac import MacError
 from wa_mcp.queue import run_due
-from wa_mcp.service import ToolError
+from wa_mcp.service import ToolError, ref
 from wa_mcp.store import StoreError
 
 UTC = dt.timezone.utc
@@ -162,6 +162,22 @@ def test_draft_prefills_person_and_copies_for_group(make):
     assert s.mac.calls[0][1] == "shalom" and "whatsapp://" not in str(s.mac.calls)
 
 
+def test_draft_link_opens_on_other_devices(make):
+    s = make()
+    out = s.wa_draft("Dana Levi", "שלום, מה נשמע? (a&b) #1")
+    assert "https://wa.me/972501111111?text=שלום%2C%20מה%20נשמע%3F%20%28a%26b%29%20%231" in out and s.mac.calls
+    assert "wa.me" not in s.wa_draft("Work Team", "hi") and "wa.me" not in s.wa_draft("Dana Levi", "x" * 1001)
+
+
+def test_draft_without_opening_whatsapp_here(make):
+    s = make()
+    s.cfg.drafts.open_on_this_mac = False
+    out = s.wa_draft("Dana Levi", "hi", "deck.pdf")
+    assert "https://wa.me/972501111111?text=hi" in out and "deck.pdf" in out
+    assert "copy" in s.wa_draft("Work Team", "hi") and "too long" in s.wa_draft("Dana Levi", "x" * 1001)
+    assert s.mac.calls == []
+
+
 def test_draft_needs_permission_and_safe_file(make, tmp_path):
     with pytest.raises(AclError):
         make(default=[C.READ]).wa_draft("Dana Levi", "hi")
@@ -294,11 +310,24 @@ def test_schedule_warns_when_the_job_is_down(make):
     now = dt.datetime.now(UTC)
     assert "has not run yet" in schedule(s, weekday_noon())
     s.queue.report(None, now)
-    assert "Warning" not in schedule(s, weekday_noon()) + s.wa_status()
-    s.queue.report("ConfigError: bad", now)
-    assert "bad" in s.wa_status()
+    assert "offered" not in schedule(s, weekday_noon()) + s.wa_status()
+    s.queue.report("ConfigError: bad acl match 'Secret Person'", now)
+    assert "job failed" in s.wa_status() and "Secret" not in s.wa_status()
     s.queue.report(None, now - dt.timedelta(hours=1))
     assert "has stopped" in s.wa_status()
+
+
+def test_scheduling_without_opening_whatsapp_here_asks_for_a_calendar_event(make):
+    s = make(GRANT)
+    s.cfg.drafts.open_on_this_mac = False
+    s.cfg.schedule.block_shabbat_and_holidays = False
+    out = schedule(s, weekday_noon())
+    assert "calendar" in out and "https://wa.me/972501111111?text=see%20you" in out
+    assert s.queue.items() == [] and s.mac.calls == [] and "reminder job" not in s.wa_status()
+    with pytest.raises(ToolError, match="minutes ahead"):
+        schedule(s, dt.datetime.now(UTC))
+    with pytest.raises(AclError):
+        schedule(s, weekday_noon(), chat="Mom")
 
 
 def due(s, now):
@@ -346,6 +375,41 @@ def test_due_snooze_and_skip_open_nothing(queued, answer, left):
     assert len(s.queue.items()) == left
 
 
+def test_unanswered_draft_keeps_its_time_and_shows_in_full(queued):
+    s, when = queued
+    s.mac.answer = "Snooze"
+    for minutes in (0, 30):
+        due(s, when + dt.timedelta(minutes=minutes))
+    listed = s.wa_scheduled("list", id=1)
+    assert f"{when.astimezone(s.tz):%H:%M}" in listed and "not answered yet" in listed
+    s.queue.add(ref(s.resolve("Dana Levi", C.READ)), "long " * 200, when, None)
+    assert "chars]" in s.wa_scheduled("list") and "chars]" not in s.wa_scheduled("list", id=2)
+
+
+def test_reminder_does_not_run_into_shabbat(queued):
+    s, when = queued
+    s.holy = lambda t: "Shabbat" if t >= when + dt.timedelta(minutes=5) else None
+    due(s, when)
+    assert s.mac.calls == [] and len(s.queue.items()) == 1
+
+
+def test_scheduled_draft_of_a_group_hidden_by_its_new_name_is_not_listed(make, root):
+    s = make([("title:Private Plans", [])], default=[C.READ, C.DRAFT])
+    s.queue.add(ChatRef("123-456@g.us", "Work Team"), "secret text", weekday_noon(), None)
+    assert "secret text" in s.wa_scheduled("list")
+    con = sqlite3.connect(root / "ChatStorage.sqlite")
+    con.execute("UPDATE ZWACHATSESSION SET ZPARTNERNAME='Private Plans' WHERE ZCONTACTJID='123-456@g.us'")
+    con.commit()
+    con.close()
+    assert s.wa_scheduled("list") == "No scheduled drafts."
+
+
+def test_title_rule_still_hides_a_person_when_contacts_cannot_be_read(make, root):
+    (root / "ContactsV2.sqlite").unlink()
+    s = make([("title:Saved Name", [])])
+    assert "Dana" not in s.wa_chats() and "Work Team" in s.wa_chats()
+
+
 def test_due_failure_does_not_block_other_drafts(queued):
     s, when = queued
     schedule(s, when + dt.timedelta(minutes=1))
@@ -354,7 +418,7 @@ def test_due_failure_does_not_block_other_drafts(queued):
     due(s, later)
     assert len(dialogs(s)) == 2
     s.queue.report(None, dt.datetime.now(UTC))
-    assert "no user interaction" in s.wa_status()  # still reported while the drafts wait to be retried
+    assert "could not be offered" in s.wa_status() and "no user interaction" not in s.wa_status()  # still reported while the drafts wait to be retried
     s.mac.answer = "Open draft"
     due(s, later)
     assert len(dialogs(s)) == 2  # both snoozed

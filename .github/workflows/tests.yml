@@ -31,8 +31,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - name: Install twice, as after an update
-        run: ./scripts/install.sh && ./scripts/install.sh
+      - name: Install twice, as after an update, the second time with uv
+        run: |
+          LINKS_ONLY=1 ./scripts/install.sh
+          pip install uv
+          ./scripts/install.sh
+          grep -q "open_on_this_mac: false" "$HOME/.config/wa-mcp/config.yaml"
       - name: The reminder job runs and Claude's config has the server
         run: |
           status="$HOME/Library/Application Support/wa-mcp/due-status.json"
@@ -43,5 +47,5 @@ jobs:
       - name: Uninstall
         run: |
           yes y | ./scripts/uninstall.sh
-          ! launchctl print "gui/$(id -u)/com.wa-mcp.due" >/dev/null 2>&1
+          if launchctl print "gui/$(id -u)/com.wa-mcp.due" >/dev/null 2>&1; then echo "the job is still loaded"; exit 1; fi
           test ! -d "$HOME/.config/wa-mcp"

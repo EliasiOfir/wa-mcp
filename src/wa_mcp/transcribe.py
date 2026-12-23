@@ -8,6 +8,8 @@ from __future__ import annotations
 import threading
 from pathlib import Path
 
+from .util import cli
+
 _models: dict = {}
 _lock = threading.Lock()  # one transcription at a time: each one already uses all cores
 
@@ -35,8 +37,9 @@ def transcribe(path: Path, model: str, language: str | None = None) -> tuple[str
         if model not in _models:
             try:
                 _models[model] = library.WhisperModel(model, device="cpu", compute_type="int8", local_files_only=True)
-            except FileNotFoundError:
-                raise TranscribeError(f"the speech model '{model}' is not on this Mac yet: run `wa-mcp model` in a terminal once") from None
+            except (FileNotFoundError, RuntimeError):  # RuntimeError: the download was interrupted
+                raise TranscribeError(f"the speech model '{model}' is not fully downloaded on the Mac that runs wa-mcp. "
+                                      f"Run this there once: {cli('model')}") from None
         try:
             segments, info = _models[model].transcribe(str(path), language=language, vad_filter=True)
             return " ".join(s.text.strip() for s in segments).strip(), info.language

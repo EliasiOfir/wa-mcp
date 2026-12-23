@@ -14,7 +14,7 @@ acl:
   #   "jid:<jid>"             best for groups; wa_chat_info shows the jid
   #   "title:<exact title>"   easy, but stops matching if the chat is renamed (any group admin can do that)
   # WhatsApp's own account (security notices) is always hidden by the code itself.
-  # Then run `wa-mcp doctor`: it lists rules that match no chat.
+  # Then run `~/wa-mcp/.venv/bin/wa-mcp doctor`: it lists rules that match no chat.
   chats: []
   #  - match: "+972501234567"
   #    permissions: [read, draft, schedule]
@@ -36,8 +36,14 @@ media:
     - ~/Documents/wa-out
   image_max_px: 1024
   max_file_mb: 50
-  whisper_model: large-v3-turbo   # smaller and faster: small, medium. After changing it, run `wa-mcp model`
+  whisper_model: large-v3-turbo   # smaller and faster: small, medium. After changing it, run `~/wa-mcp/.venv/bin/wa-mcp model`
   max_transcribe_minutes: 20
+
+drafts:
+  # false = don't open WhatsApp here, only give a link to tap on your phone or another computer.
+  # Use it on a Mac you don't sit at, such as a Mac mini that is always on. Scheduled drafts then become
+  # events in your calendar, because a reminder on that Mac's screen would not reach you.
+  open_on_this_mac: true
 
 schedule:
   min_lead_minutes: 10

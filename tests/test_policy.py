@@ -169,3 +169,15 @@ def test_installer_changes_only_its_own_entry():
     assert data == {"mcpServers": {"whatsapp": other}, "theme": "dark"}
     with pytest.raises(SystemExit, match="another server"):
         script.updated({"mcpServers": {"wa-mcp": other}}, "remove")
+
+
+def test_link_keeps_letters_and_encodes_everything_that_could_break_it():
+    from urllib.parse import parse_qs, urlsplit
+
+    from wa_mcp.ids import chat_link
+    text = "היי 👨‍👩‍👧 é &phone=1#x\n\u202e(ok) 100%+1"
+    link = chat_link("+972501111111", text)
+    assert parse_qs(urlsplit(link).query) == {"text": [text]} and urlsplit(link).fragment == ""
+    assert not set(" \n()&\u202e\u200d") & set(link)
+    for end, code in ((".", "%2E"), ("...", "..%2E"), ("_", "%5F")):  # a bare link loses these at its end when tapped
+        assert chat_link("+972501111111", "ok" + end).endswith("ok" + code)

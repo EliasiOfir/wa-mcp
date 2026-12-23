@@ -87,6 +87,11 @@ class MediaConfig:
 
 
 @dataclass
+class DraftConfig:
+    open_on_this_mac: bool = True  # False: only return a link, for a Mac nobody sits at
+
+
+@dataclass
 class ScheduleConfig:
     min_lead_minutes: int = 10
     max_days_ahead: int = 30
@@ -106,6 +111,7 @@ class Config:
     acl: AclConfig = field(default_factory=AclConfig)
     limits: Limits = field(default_factory=Limits)
     media: MediaConfig = field(default_factory=MediaConfig)
+    drafts: DraftConfig = field(default_factory=DraftConfig)
     schedule: ScheduleConfig = field(default_factory=ScheduleConfig)
     audit_path: Path = APP_DIR / "audit.jsonl"
     queue_path: Path = APP_DIR / "scheduled.json"
@@ -194,6 +200,7 @@ def load(path: str | os.PathLike | None = None) -> Config:
     media = dict(_section(raw, "media"))
     media["upload_dirs"] = [_p(d) for d in _list(media.get("upload_dirs"), "media.upload_dirs")]
     _fill(cfg.media, media, "media")
+    _fill(cfg.drafts, _section(raw, "drafts"), "drafts")
     _fill(cfg.schedule, _section(raw, "schedule"), "schedule")
     try:
         ZoneInfo(cfg.schedule.timezone)

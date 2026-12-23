@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 from conftest import FakeMac
 
+from wa_mcp import config as C
 from wa_mcp import mac as M
 from wa_mcp.server import build
 
@@ -58,6 +59,14 @@ async def test_tool_surface():
     assert names == sorted(["wa_status", "wa_chats", "wa_unread", "wa_messages", "wa_search", "wa_chat_info",
                             "wa_draft", "wa_scheduled", "wa_media", "wa_transcribe", "wa_contacts"])
     assert not [n for n in names if any(w in n for w in FORBIDDEN)]
+
+
+async def test_config_errors_do_not_name_the_chat_being_hidden():
+    def broken():
+        raise C.ConfigError("bad acl match 'Secret Person'")
+    with pytest.raises(Exception, match="wa-mcp check") as exc:
+        await build(broken).call_tool("wa_chats", {})
+    assert "Secret" not in str(exc.value)
 
 
 async def test_errors_and_results_go_through_mcp(make):

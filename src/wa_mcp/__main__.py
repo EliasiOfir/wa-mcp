@@ -33,7 +33,8 @@ def cmd_check(runtime: Runtime) -> int:
         print(f"  {raw}: {', '.join(sorted(permissions)) or 'hidden'}")
     print(f"Capabilities: {', '.join(sorted(acl.capabilities)) or 'none'}")
     print(f"Upload folders: {', '.join(map(str, cfg.media.upload_dirs)) or 'none (attachments off)'}")
-    print(f"Scheduling: {cfg.schedule.min_lead_minutes} minutes to {cfg.schedule.max_days_ahead} days ahead, "
+    print(f"Drafts: {'open in WhatsApp on this Mac, plus a link' if cfg.drafts.open_on_this_mac else 'links only, nothing opens on this Mac'}")
+    print(f"Scheduling: {'reminder on this Mac' if cfg.drafts.open_on_this_mac else 'calendar event with a link'}, {cfg.schedule.min_lead_minutes} minutes to {cfg.schedule.max_days_ahead} days ahead, "
           f"Shabbat and Yom Tov {'blocked' if cfg.schedule.block_shabbat_and_holidays else 'NOT blocked'}")
     return 0
 
