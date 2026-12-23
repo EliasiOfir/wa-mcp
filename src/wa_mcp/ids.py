@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import re
+import unicodedata
+from urllib.parse import quote
+
+MAX_LINK_TEXT = 1000  # a longer link is easy to break when it is passed on
 
 
 def one_line(text: str | None) -> str:
@@ -52,3 +56,14 @@ def international(value: str | None, country_code: str) -> str | None:
 
 def _valid(digits: str) -> str | None:
     return f"+{digits}" if 7 <= len(digits) <= 15 and digits[0] != "0" else None
+
+
+def chat_link(phone: str, text: str) -> str | None:
+    """WhatsApp's own click-to-chat link, or None when the text is too long for one.
+
+    Letters outside ASCII stay as they are: percent-encoded Hebrew is six times longer and hard to pass on intact.
+    """
+    if len(text) > MAX_LINK_TEXT:
+        return None
+    keep = lambda ch: ch > "\x7f" and unicodedata.category(ch)[0] not in "CZ"  # not spaces, controls or direction marks
+    return f"https://wa.me/{phone[1:]}?text=" + "".join(ch if keep(ch) else quote(ch, safe="", errors="replace") for ch in text)

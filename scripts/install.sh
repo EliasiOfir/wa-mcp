@@ -23,7 +23,8 @@ SPEC="$REPO[transcribe]"
 
 say "Python"
 if command -v uv >/dev/null 2>&1; then
-  uv venv --quiet --seed --allow-existing --python ">=3.11" "$VENV"
+  # Not the newest Python: speech to text needs onnxruntime, which has no build for it at first (3.15 as of 12/2026)
+  uv venv --quiet --seed --allow-existing --python 3.13 "$VENV"
   uv pip install --quiet --python "$VENV/bin/python" -e "$SPEC"
 else
   PY="$(command -v python3.13 || command -v python3.12 || command -v python3.11 || true)"

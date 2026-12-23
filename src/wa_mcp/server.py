@@ -89,7 +89,8 @@ def build(svc: Callable[[], Service]) -> MCPServer:
     def wa_draft(chat: str, text: str, file: str | None = None) -> str:
         """Put text in a chat's message box for the user to review and send. NEVER sends. Opens WhatsApp on the
         chat, which marks it as read and may replace text already typed there. Groups can't be pre-filled: the text is copied for the user to paste.
-        file: one file from media.upload_dirs, shown in Finder for the user to drag in. One draft at a time."""
+        file: one file from media.upload_dirs, shown in Finder for the user to drag in. One draft at a time.
+        For a person it also returns a link that opens the same draft on any device: pass it on exactly as given."""
         return svc().wa_draft(chat, text, file)
 
     @tool(WRITE)

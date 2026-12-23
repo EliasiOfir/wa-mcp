@@ -39,6 +39,11 @@ media:
   whisper_model: large-v3-turbo   # smaller and faster: small, medium. After changing it, run `wa-mcp model`
   max_transcribe_minutes: 20
 
+drafts:
+  # false = don't open WhatsApp here, only give a link to tap on your phone or another computer.
+  # Use it on a Mac you don't sit at, such as a Mac mini that is always on.
+  open_on_this_mac: true
+
 schedule:
   min_lead_minutes: 10
   max_days_ahead: 30

@@ -12,7 +12,7 @@ from pathlib import Path
 
 from . import config as C
 from .acl import Acl, ChatRef, plain_title
-from .ids import international, phone_from_jid
+from .ids import chat_link, international, phone_from_jid
 from .mac import MAX_TEXT, Mac
 from .queue import Queue, compose, item_chat, next_step, utcnow
 from .store import MEDIA_TYPES, Chat, Contact, Message, Store, StoreError
@@ -306,9 +306,23 @@ class Service:
     def wa_draft(self, chat, text, file=None) -> str:
         text, path = self._check_text(text), self._upload(file)
         c = self._draftable(chat, C.DRAFT)
-        compose(self.mac, ref(c), text, path)
-        _note.get().update(prefilled=bool(c.phone), file=bool(path))
-        return f"Opened WhatsApp. Nothing was sent. {next_step(ref(c), path)}"
+        here, link = self.cfg.drafts.open_on_this_mac, chat_link(c.phone, text) if c.phone else None
+        _note.get().update(prefilled=bool(c.phone), file=bool(path), opened=here)
+        if here:
+            compose(self.mac, ref(c), text, path)
+            out = [f"Opened WhatsApp. Nothing was sent. {next_step(ref(c), path)}"]
+            if link:
+                out.append(f"To send from another device instead, the user can tap: {link}")
+        else:
+            out = ["Nothing was opened or sent."]
+            if link:
+                out.append(f"Give the user this link. It opens '{c.title}' with the text filled in, on whichever device they tap it: {link}")
+            else:
+                why = "The text is too long for a link" if c.phone else "WhatsApp can't pre-fill this chat"
+                out.append(f"{why}. Show the user the text to copy and paste into '{c.title}'.")
+            if path:
+                out.append(f"A link can't carry the file. It is on this Mac: {path}")
+        return "\n".join(out)
 
     @audited
     def wa_scheduled(self, action, chat=None, text=None, at=None, file=None, id=None) -> str:

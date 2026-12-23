@@ -162,6 +162,22 @@ def test_draft_prefills_person_and_copies_for_group(make):
     assert s.mac.calls[0][1] == "shalom" and "whatsapp://" not in str(s.mac.calls)
 
 
+def test_draft_link_opens_on_other_devices(make):
+    s = make()
+    out = s.wa_draft("Dana Levi", "שלום, מה נשמע? (a&b) #1")
+    assert "https://wa.me/972501111111?text=שלום%2C%20מה%20נשמע%3F%20%28a%26b%29%20%231" in out and s.mac.calls
+    assert "wa.me" not in s.wa_draft("Work Team", "hi") and "wa.me" not in s.wa_draft("Dana Levi", "x" * 1001)
+
+
+def test_draft_without_opening_whatsapp_here(make):
+    s = make()
+    s.cfg.drafts.open_on_this_mac = False
+    out = s.wa_draft("Dana Levi", "hi", "deck.pdf")
+    assert "https://wa.me/972501111111?text=hi" in out and "deck.pdf" in out
+    assert "copy" in s.wa_draft("Work Team", "hi") and "too long" in s.wa_draft("Dana Levi", "x" * 1001)
+    assert s.mac.calls == []
+
+
 def test_draft_needs_permission_and_safe_file(make, tmp_path):
     with pytest.raises(AclError):
         make(default=[C.READ]).wa_draft("Dana Levi", "hi")

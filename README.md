@@ -38,7 +38,7 @@ Hiding a person hides your one-to-one chat with them. What they write in groups 
 | `wa_messages` | History with date range and paging, or the context around one message with that message in full |
 | `wa_search` | Search one chat or all chats, by date and direction, showing the part that matches |
 | `wa_chat_info` | Phone, group members and admins, your permissions |
-| `wa_draft` | Put text in a chat's message box. For groups, copy the text for you to paste. |
+| `wa_draft` | Put text in a chat's message box, and give a link that opens the same draft on your phone or another computer. For groups, copy the text for you to paste. |
 | `wa_scheduled` | list / schedule / cancel a draft that is offered to you at a set time |
 | `wa_media` | list / path / view (images come back downscaled to Claude) |
 | `wa_transcribe` | Voice notes and videos to text, on your Mac |
@@ -54,7 +54,7 @@ git clone git@github.com:EliasiOfir/wa-mcp.git && cd wa-mcp
 ```
 
 The installer is safe to run again, for example after `git pull`:
-1. It creates `.venv` with Python 3.11 or later, using `uv` when it is installed.
+1. It creates `.venv` with Python 3.13, using `uv` when it is installed. Without `uv` it uses the Python 3.11 to 3.13 it finds.
 2. It copies `config.example.yaml` to `~/.config/wa-mcp/config.yaml`, unless that file already exists, and creates `~/Documents/wa-out` for attachments.
 3. It adds a launchd job that checks once a minute for scheduled drafts. macOS may announce it as a new background item.
 4. It adds the `wa-mcp` server to Claude desktop's config, keeping a timestamped backup and leaving your other servers alone.
@@ -66,6 +66,12 @@ Then:
 3. Ask Claude to run `wa_status`. If access is still blocked, it names the program to add in step 1.
 
 The first added contact makes macOS ask for permission to control Contacts.
+
+### On a Mac you don't sit at
+
+wa-mcp has to run on a Mac that has the WhatsApp app and Claude desktop, for example a Mac mini that is always on. WhatsApp doesn't sync drafts between devices, so there set `drafts.open_on_this_mac: false`. `wa_draft` then opens nothing on that Mac and only gives a link. Tap it on your phone or another computer, and WhatsApp opens there with the text filled in. The link is WhatsApp's own `wa.me` format. If it opens in a browser first, the text passes through WhatsApp's website.
+
+Links work for people, with up to 1,000 characters and no file. For groups, copy the text. Reminders for scheduled drafts still appear only on the Mac that runs wa-mcp.
 
 | Command | Does |
 |---|---|
