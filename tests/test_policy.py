@@ -136,6 +136,11 @@ def test_title_rule_ignores_the_unsaved_mark():
     assert not acl(("title:Dana", [])).perms(ChatRef("998@lid", "~Dana", "+972501111111", "998@lid"))
 
 
+def test_whatsapps_own_account_is_always_hidden():
+    official = ChatRef("0@s.whatsapp.net", "WhatsApp")
+    assert not acl(("title:WhatsApp", ALL)).perms(official) and not acl().perms(official)
+
+
 def test_first_match_wins():
     assert acl(("+972501111111", [C.READ]), ("title:Dana", [])).perms(BY_PHONE) == {C.READ}
 

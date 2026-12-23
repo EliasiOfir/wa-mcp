@@ -13,6 +13,7 @@ acl:
   #   "+<phone>"              best for people; keep the quotes
   #   "jid:<jid>"             best for groups; wa_chat_info shows the jid
   #   "title:<exact title>"   easy, but stops matching if the chat is renamed (any group admin can do that)
+  # WhatsApp's own account (security notices) is always hidden by the code itself.
   # Then run `wa-mcp doctor`: it lists rules that match no chat.
   chats: []
   #  - match: "+972501234567"

@@ -14,6 +14,10 @@ class AclError(PermissionError):
     pass
 
 
+# WhatsApp's own account: security notices and codes arrive here. Never readable, whatever the config says.
+ALWAYS_HIDDEN_JIDS = {"0@s.whatsapp.net"}
+
+
 @dataclass(frozen=True)
 class ChatRef:
     jid: str
@@ -76,6 +80,8 @@ class Acl:
         return self._judge(chat)[1]
 
     def _judge(self, chat: ChatRef) -> tuple[frozenset[str], bool]:
+        if chat.jid in ALWAYS_HIDDEN_JIDS:
+            return frozenset(), False
         ceiling = None
         for _, kind, value, permissions in self.rules:
             if _matches(kind, value, chat):
