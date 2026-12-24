@@ -28,12 +28,13 @@ What Claude reads is sent to Claude as part of your conversation. Hide chats tha
 
 Hiding a person hides your one-to-one chat with them. What they write in groups that Claude can read stays visible.
 
-## Tools (11)
+## Tools (12)
 
 | Tool | Actions |
 |---|---|
 | `wa_status` | Checks access, how far back the history on this Mac goes, and setup problems |
-| `wa_chats` | List and filter by query, kind, unread or archived |
+| `wa_chats` | List and filter by query, kind, unread, archived, WhatsApp list or muted |
+| `wa_lists` | Your WhatsApp lists and how many chats each has |
 | `wa_unread` | Unread chats with counts and the last message |
 | `wa_messages` | History with date range and paging, or the context around one message with that message in full |
 | `wa_search` | Search one chat or all chats, by date and direction, showing the part that matches |
@@ -62,7 +63,7 @@ The installer is safe to run again, for example after `git pull`:
 
 Then:
 1. Hide the chats that should stay private in `~/.config/wa-mcp/config.yaml`.
-2. Open System Settings → Privacy & Security → Full Disk Access, press +, then Cmd-Shift-G, and add the Python program that the installer names. Claude desktop starts local servers with their own permissions, so turning on Claude itself doesn't help. This access covers all your files, not only WhatsApp's, so with `uv` the installer gives wa-mcp a Python that nothing else uses.
+2. Open System Settings → Privacy & Security → Full Disk Access, press +, then Cmd-Shift-G, and add the Python program that the installer names. Claude desktop starts local servers with their own permissions, so turning on Claude itself doesn't help. If macOS offers **Choose Folders**, take it and choose only `~/Library/Group Containers/group.net.whatsapp.WhatsApp.shared`; that is enough. Full access would cover all your files, so with `uv` the installer gives wa-mcp a Python that nothing else uses.
 3. Open Claude desktop and ask it to run `wa_status`.
 
 The first added contact makes macOS ask, on that Mac's screen, for permission to control Contacts. The contact reaches your phone only if both use the same contacts account, such as iCloud.
@@ -108,4 +109,4 @@ The tests use a made-up database with the same layout and never open WhatsApp. O
 - **Files can't be attached to a draft automatically.** The file is shown in Finder for you to drag in.
 - **Scheduled drafts don't send.** With reminders on the Mac, it must be awake and you must be there. Drafts due together are offered one at a time, a few minutes apart. For real scheduled sending, use WhatsApp's own scheduler on your phone.
 - **You can draft only in chats that already exist** in WhatsApp on that Mac, not to a new contact.
-- Marking as read, pinning, muting, WhatsApp lists, creating, managing or leaving groups, reactions, edits and poll results are not available.
+- Marking as read, pinning, muting, changing WhatsApp lists, creating, managing or leaving groups, reactions, edits and poll results are not available.

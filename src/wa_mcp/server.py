@@ -61,10 +61,18 @@ def build(svc: Callable[[], Service]) -> MCPServer:
 
     @tool(RO)
     def wa_chats(query: str | None = None, kind: Literal["person", "group", "channel"] | None = None,
-                 unread_only: bool = False, archived: bool = False, limit: int = 50) -> str:
+                 unread_only: bool = False, archived: bool = False, limit: int = 50, list_name: str | None = None,
+                 muted: bool | None = None) -> str:
         """List chats, newest first: id, kind, title, phone, last activity, unread count, and your permissions
-        where they differ from the default."""
-        return svc().wa_chats(query, kind, unread_only, archived, limit)
+        where they differ from the default. list_name: only chats in that WhatsApp list, archived ones too.
+        muted: true for only muted chats, false for only the others."""
+        return svc().wa_chats(query, kind, unread_only, archived, limit, list_name, muted)
+
+    @tool(RO)
+    def wa_lists() -> str:
+        """The user's WhatsApp lists (chat folders) and how many chats each has. wa_chats with list_name shows the chats.
+        Lists can't be changed here."""
+        return svc().wa_lists()
 
     @tool(RO)
     def wa_unread(include_archived: bool = False, limit: int = 30) -> str:
@@ -87,7 +95,7 @@ def build(svc: Callable[[], Service]) -> MCPServer:
 
     @tool(RO)
     def wa_chat_info(chat: str) -> str:
-        """Chat details: phone, group members and admins, your permissions."""
+        """Chat details: phone, group members and admins, mute, WhatsApp lists, your permissions."""
         return svc().wa_chat_info(chat)
 
     @tool(WRITE)
