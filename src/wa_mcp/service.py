@@ -182,11 +182,14 @@ class Service:
     # --- reading
 
     @audited
-    def wa_chats(self, query=None, kind=None, unread_only=False, archived=False, limit=50) -> str:
+    def wa_chats(self, query=None, kind=None, unread_only=False, archived=False, limit=50, list_name=None, muted=None) -> str:
         want = " ".join((query or "").split()).casefold()
         phone = self._phone(query) if query and re.fullmatch(r"\+?[\d\s()\-]{7,}", query.strip()) else None
+        mutes = self._mutes() if muted is None else self.store.mutes()
+        inside = self._list(list_name) if list_name else None
         found = [c for c in self._visible()
-                 if c.archived == archived and (not kind or c.kind == kind) and (not unread_only or c.unread)
+                 if (c.archived == archived or (inside is not None and not archived))
+                 and (inside is None or c.pk in inside) and (muted is None or (c.pk in mutes) == muted) and (not kind or c.kind == kind) and (not unread_only or c.unread)
                  and (not want or want in c.title.casefold() or want in (c.phone or "") or (phone and c.phone == phone))]
         limit = between(limit, 50, 200)
         out = Budget(self.cfg.limits.response_char_budget)
@@ -195,11 +198,38 @@ class Service:
             number = f" {c.phone}" if c.phone and c.phone != c.title else ""
             perms = self.acl.perms(ref(c))
             special = f" [only {','.join(sorted(perms))}]" if perms != self.acl.default else ""
-            if not out.add(f"id:{c.pk} {c.kind} {c.title}{number} last:{local_time(c.last, self.tz)}{unread}{special}"):
+            if not out.add(f"id:{c.pk} {c.kind} {c.title}{number} last:{local_time(c.last, self.tz)}{unread}{' pinned' if c.pinned else ''}{' muted' if c.pk in mutes else ''}{special}"):
                 break
         if len(out.lines) < len(found):
             out.lines.append(f"…{len(found) - len(out.lines)} more. Narrow with query.")
         return out.text() or "No matching chats."
+
+    def _mutes(self) -> dict:
+        try:
+            return self.store.mutes()
+        except StoreError:
+            return {}  # only an extra on a chat line; asking for muted chats reports the problem
+
+    def _lists(self) -> list[tuple[str, set[int], int]]:
+        """Each list with its visible chats, and how many entries match no known chat."""
+        everyone, out = self.store.chats(), []
+        by_id = {i: c for c in everyone for i in (c.lid, c.phone and f"{c.phone[1:]}@s.whatsapp.net", c.jid) if i}
+        visible = {c.pk for c in everyone if self.acl.perms(ref(c))}
+        for name, ids in self.store.lists():
+            chats = {by_id[i].pk for i in ids if i in by_id}
+            out.append((name, chats & visible, sum(i not in by_id for i in ids)))
+        return out
+
+    def _list(self, name: str) -> set[int]:
+        found = [chats for title, chats, _ in self._lists() if plain_title(title) == plain_title(name)]
+        if not found:
+            raise ToolError(f"no list named '{name}'. Use wa_lists to see them.")
+        return set().union(*found)
+
+    @audited
+    def wa_lists(self) -> str:
+        return "\n".join(f"{name}: {len(chats)} chats" + (f" (+{lost} entries that match no chat here)" if lost else "")
+                         for name, chats, lost in self._lists()) or "No lists."
 
     @audited
     def wa_unread(self, include_archived=False, limit=30) -> str:
@@ -299,6 +329,13 @@ class Service:
         lines = [f"id:{c.pk} {c.title} ({c.kind})", f"jid: {c.jid}"]
         if c.phone:
             lines.append(f"phone: {c.phone}")
+        if until := self._mutes().get(c.pk):
+            far = until - utcnow() > dt.timedelta(days=366)
+            lines.append("muted: always" if far else f"muted until: {local_time(until, self.tz)}")
+        try:
+            lines.append(f"lists: {', '.join(name for name, chats, _ in self._lists() if c.pk in chats) or 'none'}")
+        except StoreError:
+            pass  # wa_lists reports the problem
         lines.append(f"your permissions: {', '.join(sorted(self.acl.perms(ref(c))))}")
         if c.kind == "group":
             members = sorted(self.store.members(c.pk), key=lambda m: (not m["admin"], m["name"].casefold()))

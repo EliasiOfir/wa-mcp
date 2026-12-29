@@ -23,6 +23,7 @@ from .util import cli
 
 EPOCH = 978307200  # Core Data dates count from 2001-01-01 UTC
 CHATS_DB, CONTACTS_DB, LID_DB = "ChatStorage.sqlite", "ContactsV2.sqlite", "LID.sqlite"
+LISTS_DB = "Labels.sqlite"
 
 GROUP_EVENT = 6  # joins, leaves and similar notices: noise for reading, so they are left out
 KINDS = {
@@ -54,6 +55,7 @@ class Chat:
     last: dt.datetime | None
     archived: bool
     unsure_name: bool = False  # contacts couldn't be read, so the title may not be the saved name
+    pinned: bool = False
 
     @property
     def kind(self) -> str:
@@ -100,6 +102,17 @@ def from_core(value) -> dt.datetime | None:
     return dt.datetime.fromtimestamp(float(value) + EPOCH, dt.timezone.utc) if value else None
 
 
+def last_activity(value) -> tuple[dt.datetime | None, bool]:
+    """(date, pinned). WhatsApp appears to keep a pinned chat on top by moving its date 7,000 years ahead."""
+    try:
+        when = from_core(value)
+        if when and when.year >= 9000:
+            return when.replace(year=when.year - 7000), True
+        return when, False
+    except (OverflowError, ValueError):
+        return None, False
+
+
 def to_core(value: dt.datetime) -> float:
     return value.timestamp() - EPOCH
 
@@ -137,7 +150,8 @@ class Store:
             raise StoreError(f"{name} not found. Is the WhatsApp Mac app installed and linked to your phone?") from None
         except PermissionError:
             raise StoreError("macOS blocked access to WhatsApp's data. On the Mac that runs wa-mcp, open System Settings > Privacy & "
-                             "Security > Full Disk Access, press +, then Cmd-Shift-G, and add this program: "
+                             "Security > Full Disk Access, press +, then Cmd-Shift-G, and add the program below. If macOS offers Choose Folders, "
+                             f"choose only {self.root} . Program: "
                              f"{Path(sys.executable).resolve()} . Then quit and reopen Claude. Turning on Claude itself doesn't help, "
                              "because it starts local servers with their own permissions.") from None
         tmp = con = None
@@ -284,10 +298,56 @@ class Store:
                 title = name
             elif jid_kind(jid) == "person" and not people.problem and re.search(r"[^\W\d_]", title) and title != jid:
                 title = f"~{title.lstrip('~ ')}"  # not a saved contact, so possibly a name they chose
+            last, pinned = last_activity(r["ZLASTMESSAGEDATE"])
             out.append(Chat(r["Z_PK"], jid, title, phone, lid,
-                            r["ZUNREADCOUNT"] or 0, from_core(r["ZLASTMESSAGEDATE"]), bool(r["archived"]),
-                            jid_kind(jid) == "person" and bool(people.problem)))
+                            r["ZUNREADCOUNT"] or 0, last, bool(r["archived"]),
+                            jid_kind(jid) == "person" and bool(people.problem), pinned))
+        return sorted(out, key=lambda c: c.last.timestamp() if c.last else 0, reverse=True)
+
+    def mutes(self) -> dict[int, dt.datetime]:
+        """End of the mute by chat, for chats muted now. WhatsApp has two places for it, so the later date counts."""
+        now, out = dt.datetime.now(dt.timezone.utc), {}
+        with self._open(CHATS_DB) as con:
+            found, known = [], False
+            if {"ZJID", "ZMUTEDUNTIL"} <= self._cols(con, "ZWACHATPUSHCONFIG"):
+                known = True
+                found += con.execute("SELECT s.Z_PK, p.ZMUTEDUNTIL FROM ZWACHATPUSHCONFIG p JOIN ZWACHATSESSION s ON s.ZCONTACTJID = p.ZJID").fetchall()
+            if {"ZCHATSESSION", "ZMUTEDATE"} <= self._cols(con, "ZWACHATPROPERTIES"):
+                known = True
+                found += con.execute("SELECT ZCHATSESSION, ZMUTEDATE FROM ZWACHATPROPERTIES WHERE ZCHATSESSION IS NOT NULL").fetchall()
+        if not known:
+            raise StoreError("WhatsApp's layout for muted chats changed; wa-mcp needs an update")
+        for pk, value in found:
+            try:
+                until = from_core(value)
+            except (OverflowError, ValueError):  # beyond the calendar: muted for good
+                until = dt.datetime.max.replace(tzinfo=dt.timezone.utc)
+            if until and until > max(now, out.get(pk, now)):
+                out[pk] = until
         return out
+
+    def lists(self) -> list[tuple[str, set[str]]]:
+        """WhatsApp's chat lists in their own order: name, and the ids of the entries in it."""
+        with self._open(LISTS_DB) as con:
+            label, entry = self._cols(con, "ZWASMBLABEL"), self._cols(con, "ZWASMBLABELEDENTITYPROXY")
+            link = None  # Core Data numbers the join table and its columns, so look them up
+            for r in con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Z\\_%' ESCAPE '\\'").fetchall():
+                cols = self._cols(con, r["name"])
+                ends = [next((c for c in cols if re.fullmatch(rf"Z_\d+{end}", c)), None) for end in ("LABELS", "PROXIES")]
+                if all(ends):
+                    link = (r["name"], *ends)
+            if not {"Z_PK", "ZNAME"} <= label or not {"Z_PK", "ZENTITYKEY", "ZCONTACTJID"} <= entry or not link:
+                raise StoreError("WhatsApp's layout for lists changed; wa-mcp needs an update")
+            active = "WHERE IFNULL(ZISACTIVE,1)=1" if "ZISACTIVE" in label else ""
+            order = "ZORDERINDEX, Z_PK" if "ZORDERINDEX" in label else "Z_PK"
+            out = {r["Z_PK"]: (one_line(r["ZNAME"]), set()) for r in
+                   con.execute(f"SELECT Z_PK, ZNAME FROM ZWASMBLABEL {active} ORDER BY {order}") if one_line(r["ZNAME"])}
+            table, to_label, to_entry = link
+            for r in con.execute(f"SELECT j.{to_label} AS label, e.ZENTITYKEY AS k, e.ZCONTACTJID AS c FROM {table} j "
+                                 f"JOIN ZWASMBLABELEDENTITYPROXY e ON e.Z_PK = j.{to_entry}"):
+                if r["label"] in out and (r["k"] or r["c"]):
+                    out[r["label"]][1].add(str(r["k"] or r["c"]))
+            return list(out.values())
 
     def members(self, chat_pk: int) -> list[dict]:
         with self._open(CHATS_DB) as con:

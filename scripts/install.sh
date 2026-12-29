@@ -96,6 +96,8 @@ cat <<MSG
 1. To hide chats from Claude, edit the acl section in $CFG. Changes apply at once.
 2. System Settings > Privacy & Security > Full Disk Access: press +, then Cmd-Shift-G, and add this program:
    $("$VENV/bin/python" -c 'import os, sys; print(os.path.realpath(sys.executable))')
+   If macOS offers "Choose Folders", take it and choose only this folder:
+   $HOME/Library/Group Containers/group.net.whatsapp.WhatsApp.shared
    Claude itself doesn't need to be on that list for wa-mcp.
 3. Open Claude desktop and ask it to run wa_status.
 Update later with: git -C "$REPO" pull && "$REPO/scripts/install.sh"

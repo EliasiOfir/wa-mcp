@@ -12,7 +12,7 @@ from wa_mcp.acl import AclError, ChatRef
 from wa_mcp.mac import MacError
 from wa_mcp.queue import run_due
 from wa_mcp.service import ToolError, ref
-from wa_mcp.store import StoreError
+from wa_mcp.store import StoreError, to_core
 
 UTC = dt.timezone.utc
 HIDE_MOM = [("+972502222222", [])]
@@ -495,3 +495,61 @@ def test_audit_log_rotates(make):
     for _ in range(3):
         s.wa_chats()
     assert len(s.cfg.audit_path.read_text().splitlines()) == 1 and s.cfg.audit_path.with_name("audit.jsonl.1").exists()
+
+
+# --- lists and mute
+
+def add_lists(root):
+    con = sqlite3.connect(root / "Labels.sqlite")
+    con.executescript("""
+      CREATE TABLE ZWASMBLABEL (Z_PK INTEGER PRIMARY KEY, ZNAME, ZISACTIVE, ZORDERINDEX);
+      CREATE TABLE ZWASMBLABELEDENTITYPROXY (Z_PK INTEGER PRIMARY KEY, ZENTITYKEY, ZENTITYTYPE, ZCONTACTJID);
+      CREATE TABLE Z_1PROXIES (Z_1LABELS, Z_2PROXIES);
+      INSERT INTO ZWASMBLABEL VALUES (1,'Family',1,2), (2,'Work',1,1), (3,'Old',0,3);
+      INSERT INTO ZWASMBLABELEDENTITYPROXY VALUES (1,'972501111111@s.whatsapp.net',0,NULL), (2,NULL,0,'972502222222@s.whatsapp.net'),
+        (3,'123-456@g.us',0,NULL), (4,'3EB0AA',1,'972501111111@s.whatsapp.net');
+      INSERT INTO Z_1PROXIES VALUES (1,1), (1,2), (2,3), (2,4), (3,1);
+    """)
+    con.commit()
+    con.close()
+
+
+def test_lists(make, root):
+    add_lists(root)
+    s = make()
+    assert s.wa_lists().splitlines() == ["Work: 1 chats (+1 entries that match no chat here)", "Family: 2 chats"]
+    family = s.wa_chats(list_name="family")
+    assert "Dana Levi" in family and "Mom" in family and "Work Team" not in family
+    assert "lists: Family" in s.wa_chat_info("Dana Levi")
+    with pytest.raises(ToolError, match="no list"):
+        s.wa_chats(list_name="Old")
+    hidden = make(HIDE_MOM)
+    assert "Family: 1 chats" in hidden.wa_lists() and "Mom" not in hidden.wa_chats(list_name="Family")
+
+
+def test_mute(make, root):
+    with pytest.raises(StoreError, match="muted"):
+        make().wa_chats(muted=True)
+    later = to_core(dt.datetime.now(UTC) + dt.timedelta(hours=5))
+    con = sqlite3.connect(root / "ChatStorage.sqlite")
+    con.execute("CREATE TABLE ZWACHATPUSHCONFIG (Z_PK INTEGER PRIMARY KEY, ZJID, ZMUTEDUNTIL)")
+    con.executemany("INSERT INTO ZWACHATPUSHCONFIG (ZJID, ZMUTEDUNTIL) VALUES (?,?)", [
+        ("972501111111@s.whatsapp.net", later), ("972502222222@s.whatsapp.net", 1.0), ("123-456@g.us", 1e15)])
+    con.commit()
+    con.close()
+    s = make()
+    muted, rest = s.wa_chats(muted=True), s.wa_chats(muted=False)
+    assert "Dana Levi" in muted and "Work Team" in muted and "Mom" not in muted and "Mom" in rest and "Dana Levi" not in rest
+    assert "muted until" in s.wa_chat_info("Dana Levi") and "muted: always" in s.wa_chat_info("Work Team")
+
+
+def test_pinned_chat_has_its_real_date(make, root):
+    con = sqlite3.connect(root / "ChatStorage.sqlite")
+    pinned = dt.datetime(9026, 12, 21, 7, 0, tzinfo=UTC)
+    con.execute("UPDATE ZWACHATSESSION SET ZLASTMESSAGEDATE=? WHERE ZPARTNERNAME='Mom'", (to_core(pinned),))
+    con.commit()
+    con.close()
+    s = make()
+    lines = s.wa_chats().splitlines()
+    assert "Dana Levi" in lines[0] and [("Mom" in x) for x in lines] == [(" pinned" in x) for x in lines]
+    assert "9026" not in s.wa_chats() + s.wa_unread()
